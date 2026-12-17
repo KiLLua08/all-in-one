@@ -1,0 +1,6 @@
+outs:
+- md5: 8fca98fc0e4daeb9f95e1e3149fd3b40.dir
+  size: 17483346
+  nfiles: 2234
+  hash: md5
+  path: kubernetes

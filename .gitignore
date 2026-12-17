@@ -1,5 +1,11 @@
 .venv/
-data/
+# Raw data directories – tracked by DVC, not committed to Git directly.
+# DVC metadata files (*.dvc) ARE committed to Git; only the raw content is excluded.
+# Git ignores the contents of the raw data directories, but not the directory itself
+# or any *.dvc sidecar files stored alongside the tracked paths.
+data/raw/kubernetes/
+data/raw/release-1.27/
+data/raw/release-1.35/
 __pycache__/
 .env
 mlruns/
