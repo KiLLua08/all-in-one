@@ -38,3 +38,29 @@ graph TD
 1. `python -m venv .venv`
 2. `source .venv/bin/activate` (or `.venv\Scripts\activate` on Windows)
 3. `pip install -e ".[dev]"`
+
+## Downloading Kubernetes Documentation
+
+Documentation is fetched from [kubernetes/website](https://github.com/kubernetes/website) using the official `dev-{major}.{minor}` branches (e.g. `dev-1.29`). No Git tooling is required — the downloader uses the GitHub API and raw content URLs.
+
+```powershell
+# Download v1.29 and v1.30
+python -m all_in_one.ingestion.downloader --versions v1.29 v1.30
+
+# Force redownload of existing files
+python -m all_in_one.ingestion.downloader --versions v1.29 --force
+
+# Custom output directory
+python -m all_in_one.ingestion.downloader --versions v1.29 --output data\raw\kubernetes
+```
+
+Files are saved under `data/raw/kubernetes/{version}/` preserving the original directory hierarchy. The `data/` directory is excluded from Git (see `.gitignore`); a future DVC phase will manage data provenance.
+
+Supported versions: **v1.29**, **v1.30**, **v1.31**. See `src/all_in_one/ingestion/version_map.py` to add more.
+
+## Running Tests
+
+```powershell
+python -m pytest -v
+python -m ruff check .
+```

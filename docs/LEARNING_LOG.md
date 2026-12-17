@@ -125,3 +125,191 @@ python -m pip check
 - `pytest`: 55 passed (54 parser tests + 1 smoke test)
 - `ruff check`: All checks passed
 - `pip check`: No broken requirements found
+
+---
+
+## Phase 3: Versioned Kubernetes Documentation Downloader
+
+**Built:**
+- `src/all_in_one/ingestion/version_map.py` — verified branch mapping
+- `src/all_in_one/ingestion/downloader.py` — HTTP-based downloader with CLI
+- `tests/test_downloader.py` — 42 tests, fully offline (all network mocked)
+
+### Where the data comes from
+
+Source repository: **https://github.com/kubernetes/website**
+
+The kubernetes/website repository contains the Hugo source for the Kubernetes
+documentation website. English documentation lives under `content/en/docs/`.
+
+Each supported documentation version maps to a **`dev-{major}.{minor}` branch**
+on that repository. This mapping was verified by confirming that
+`content/en/docs/` with its expected subdirectories (`concepts`, `tasks`,
+`tutorials`, `reference`, `setup`) exists on each branch via the GitHub
+Contents API.
+
+### How version mapping works
+
+Kubernetes release tags (e.g. `v1.29.0`) on the kubernetes/website repo
+correspond to website build/deployment snapshots, **not** to documentation
+content versions. The correct references are the `dev-` branches:
+
+| Version label | Branch        | Verification status |
+|---------------|---------------|---------------------|
+| `v1.29`       | `dev-1.29`    | Confirmed ✓         |
+| `v1.30`       | `dev-1.30`    | Confirmed ✓         |
+| `v1.31`       | `dev-1.31`    | Confirmed ✓         |
+
+Verification was done on 2025-07-20 using:
+```
+GET https://api.github.com/repos/kubernetes/website/contents/content/en/docs?ref=dev-1.29
+```
+Which returned a directory listing including `concepts/`, `tasks/`, `tutorials/`,
+`reference/`, and `setup/`.
+
+To add a new version, confirm the branch exists on GitHub, check that
+`content/en/docs/` is present, and add the entry to `version_map.py`.
+
+### Downloader architecture
+
+The downloader avoids cloning the entire repository (>1 GB) by using three
+GitHub API endpoints:
+
+1. **Git Trees API (top-level, non-recursive)** — walks `branch root → content
+   → en → docs` to retrieve the tree SHA for `content/en/docs/`.
+2. **Git Trees API (recursive)** — fetches the full recursive file listing for
+   the docs subtree in a single request.
+3. **raw.githubusercontent.com** — downloads each `.md` file individually.
+
+This approach requires no Git tooling, works on Windows and Linux, and downloads
+only Markdown files (images and other assets are skipped).
+
+Retry logic: up to 3 retries with exponential back-off on HTTP 429/503 and
+transient network errors. Non-retryable HTTP errors (e.g. 404) are raised
+immediately. A single-file download failure is logged and skipped rather than
+aborting the entire version.
+
+### How to download documentation (Windows PowerShell)
+
+```powershell
+# Activate the virtual environment
+.\.venv\Scripts\Activate.ps1
+
+# Download v1.29 and v1.30 into the default data directory
+python -m all_in_one.ingestion.downloader --versions v1.29 v1.30
+
+# Download with a custom output directory
+python -m all_in_one.ingestion.downloader --versions v1.29 --output data\raw\kubernetes
+
+# Force redownload even if files already exist
+python -m all_in_one.ingestion.downloader --versions v1.29 --force
+
+# Download with verbose debug logging
+python -m all_in_one.ingestion.downloader --versions v1.29 --log-level DEBUG
+```
+
+### Where downloaded files are stored
+
+```
+data/
+└── raw/
+    └── kubernetes/
+        ├── v1.29/
+        │   ├── _index.md
+        │   ├── concepts/
+        │   │   ├── architecture/
+        │   │   │   └── nodes.md
+        │   │   └── workloads/
+        │   │       └── pods.md
+        │   ├── tasks/
+        │   └── tutorials/
+        └── v1.30/
+            └── ...
+```
+
+The directory structure mirrors `content/en/docs/` from the kubernetes/website
+repository. Files for different versions are kept in separate subdirectories and
+are never mixed.
+
+### Why datasets are not committed to Git
+
+The raw Kubernetes documentation across three versions amounts to several
+thousand Markdown files and multiple megabytes of text. Committing large data
+files to Git:
+
+- Bloats the repository for every clone and checkout.
+- Makes it harder to update (a data change forces a full re-clone on CI).
+- Is incompatible with the upcoming DVC (Data Version Control) phase of the
+  project, which will manage data artifacts in a dedicated remote store.
+
+The `data/` directory is already listed in `.gitignore`. Future phases will use
+DVC to track data provenance and enable reproducible downloads without
+committing the files themselves.
+
+### How the downloader connects to the parser
+
+The file path written by the downloader (e.g.
+`data/raw/kubernetes/v1.29/concepts/workloads/pods.md`) can be passed directly
+to `parse_markdown_file`:
+
+```python
+from all_in_one.ingestion.parser import parse_markdown_file
+
+doc = parse_markdown_file(
+    "data/raw/kubernetes/v1.29/concepts/workloads/pods.md",
+    version="v1.29",
+)
+print(doc.title)        # e.g. "Pods"
+print(doc.url)          # https://kubernetes.io/docs/concepts/workloads/pods
+print(doc.section_path) # Concepts > Workloads > Pods
+```
+
+The parser's `_build_url` function locates the `content/en/docs/` segment in the
+path to generate the correct URL. Because the downloaded files are stored at
+`data/raw/kubernetes/{version}/`, the path does **not** contain
+`content/en/docs/` and the parser falls back to using the full path after
+`data/raw/kubernetes/{version}/` as the URL suffix. A future integration step
+should either: (a) pass the relative path directly to the parser, or (b) adjust
+`_build_url` to also handle `data/raw/kubernetes/{version}/` as a known prefix.
+This is documented as a known limitation.
+
+### Important technical decisions
+
+**GitHub Git Trees API over `git clone --filter=blob:none`.** A sparse/partial
+clone requires Git 2.27+ and complicates cross-platform setup. The Trees API
+approach requires only Python's standard library (`urllib.request`, `json`) and
+no external binaries.
+
+**Only `.md` files are downloaded.** Images (`*.png`, `*.svg`), YAML
+configuration, and other assets are excluded. The parser only consumes Markdown,
+and downloading non-text assets would add significant download time and storage
+for no retrieval benefit.
+
+**`data/` is already in `.gitignore`.** No `.gitignore` changes were needed.
+The existing entry was confirmed to cover `data/raw/kubernetes/`.
+
+**`version_map.py` as the single source of truth.** Both the downloader and
+tests import from `version_map.py`. Adding a new version requires only a
+one-line addition there; no other files need changing.
+
+**Tests are fully offline.** All `urlopen` calls are intercepted with
+`unittest.mock.patch`. This keeps CI fast (< 3 seconds for 42 tests) and
+independent of GitHub API availability or rate limits.
+
+### Validation commands
+
+```powershell
+# Full test suite (97 tests)
+python -m pytest -v
+
+# Lint
+python -m ruff check .
+
+# Dependency integrity
+python -m pip check
+```
+
+**Results:**
+- `pytest`: 97 passed (42 downloader + 54 parser + 1 smoke)
+- `ruff check`: All checks passed
+- `pip check`: No broken requirements found
