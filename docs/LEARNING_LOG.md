@@ -313,3 +313,115 @@ python -m pip check
 - `pytest`: 97 passed (42 downloader + 54 parser + 1 smoke)
 - `ruff check`: All checks passed
 - `pip check`: No broken requirements found
+
+---
+
+## Phase 2.1: Downloader–Parser Integration Fixes
+
+**Built:** Corrections to parser/downloader integration, failure reporting,
+tree truncation handling, and version verification.
+
+Files changed:
+- `src/all_in_one/ingestion/parser.py` — dual-layout path recognition,
+  `source_rel_path` field, `parse_downloaded_file()` convenience function
+- `src/all_in_one/ingestion/downloader.py` — `DownloadResult` dataclass,
+  atomic writes, truncation hard error
+- `src/all_in_one/ingestion/version_map.py` — full verification evidence for
+  all three versions
+- `tests/test_parser.py` — expanded to 109 tests covering both path layouts,
+  `_decompose_path`, `_build_url`, `parse_downloaded_file`
+- `tests/test_downloader.py` — expanded to 55 tests covering `DownloadResult`,
+  truncation raising, atomic write cleanup, CLI exit codes
+
+### Problem 1: Parser/downloader path incompatibility — fixed
+
+The downloader stores files at `data/raw/kubernetes/{version}/{rel}`.
+The parser previously only recognised `content/en/docs/` paths, so downloaded
+files would get URLs containing the full storage path rather than the canonical
+`https://kubernetes.io/docs/{rel}` URL.
+
+**Fix:** Added `_decompose_path(path)` which normalises OS path separators,
+then checks for two recognised prefixes in order:
+
+1. `content/en/docs/` → strips prefix, returns `(rel_path, None)`
+2. `data/raw/kubernetes/` → strips prefix, extracts version segment and
+   `rel_path`, returns `(rel_path, version)`
+
+Both `_build_url` and `_build_section_path` now delegate to `_decompose_path`
+so they produce identical output for both layouts.
+
+A new `source_rel_path` field on `ParsedDocument` exposes the doc-relative path
+(e.g. `concepts/workloads/pods.md`) independently of the storage layout.
+
+A new `parse_downloaded_file(path)` function extracts the version from the path
+automatically and raises `ValueError` when the path is not a downloaded-dataset
+path.
+
+Verified in tests:
+- `test_source_and_downloaded_paths_produce_same_url`
+- `test_downloaded_path_url_correct`
+- `test_section_path_via_round_trip_downloaded`
+- Windows backslash variants of all path tests
+
+### Problem 2: Download failures not reported as errors — fixed
+
+Previously `download_version` returned `(downloaded, skipped)` and silently
+swallowed individual file failures (logging them but not propagating the signal
+to the CLI, which could exit 0 even after files failed).
+
+**Fix:** Replaced the `(int, int)` return type with `DownloadResult`, a
+dataclass that tracks `downloaded`, `skipped`, `failed`, `failed_paths` (a list
+of `(path, reason)` pairs), and a `complete` property.  `download_version` calls
+`result.record_failure(rel_path, reason)` for each HTTP or network error; the
+result is returned with `complete = False` when any file failed.
+
+The CLI checks `result.complete` and sets `any_failure = True` when it is
+`False`, returning exit code 1.
+
+Atomic write: files are written to `{dest}.tmp` first, then renamed into place.
+If the download raises, the `.tmp` file is unlinked.  An existing cached file
+is never corrupted by a failed force-redownload.
+
+### Problem 3: Version mapping verification — updated
+
+All three versions were confirmed against the GitHub Contents API on 2025-07-20:
+
+| Version | Branch    | Branch SHA (prefix)  | Witness .md files              |
+|---------|-----------|----------------------|--------------------------------|
+| v1.29   | dev-1.29  | 568279084afc…        | _index.md (90B), test.md (10728B) |
+| v1.30   | dev-1.30  | 344254b07fa2…        | _index.md (90B), test.md (10728B) |
+| v1.31   | dev-1.31  | b1972bd5a3c3…        | _index.md (90B), test.md (10917B) |
+
+Each branch has `concepts`, `tasks`, `tutorials`, `reference`, `setup` as
+top-level subdirectories under `content/en/docs/`.  All entries in
+`version_map.py` are verified.
+
+### Problem 4: Tree truncation — fixed
+
+Previously `_list_markdown_files` warned on a truncated GitHub tree response
+and continued, potentially producing an incomplete download with no error
+signal.
+
+**Fix:** Truncation now raises `ValueError` immediately with an actionable
+error message that names the SHA and suggests how to resolve it (fetch sub-trees
+individually or use sparse-checkout).  `download_version` propagates this
+exception so the CLI reports a failure.  Tests verify both the raise and the
+error message content.
+
+### Validation commands
+
+```powershell
+# Full test suite (165 tests)
+python -m pytest -v
+
+# Lint
+python -m ruff check .
+
+# Dependency integrity
+python -m pip check
+```
+
+**Results:**
+- `pytest`: 165 passed (55 downloader + 109 parser + 1 smoke)
+- `ruff check`: All checks passed
+- `pip check`: No broken requirements found

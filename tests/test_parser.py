@@ -6,9 +6,17 @@ Coverage targets
 - strip_html_comments    – single-line and multi-line comments
 - rewrite_internal_links – plain path, .md suffix, fragment, non-/docs/ paths
 - clean_body             – combined pipeline + blank-line collapsing + strip
-- ParsedDocument.section_path – prefix removal, friendly names, Windows paths
+- _decompose_path        – source-tree layout, downloaded-dataset layout,
+                           Windows backslash paths, fallback
+- _build_url             – source-tree and downloaded-dataset path styles
+- _build_section_path    – breadcrumb never contains data/raw/kubernetes/
+                           or version segment; friendly names; fallback
+- ParsedDocument.section_path – delegates to _build_section_path
 - parse_markdown_file    – round-trip through a real tmp file, version
-                           preservation, URL generation, missing/empty title
+                           preservation, URL generation, missing/empty title,
+                           source_rel_path field
+- parse_downloaded_file  – auto-extracts version; raises on wrong layout
+- Windows and POSIX path compatibility throughout
 """
 
 from __future__ import annotations
@@ -16,9 +24,15 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 
+import pytest
+
 from all_in_one.ingestion.parser import (
     ParsedDocument,
+    _build_section_path,
+    _build_url,
+    _decompose_path,
     clean_body,
+    parse_downloaded_file,
     parse_markdown_file,
     rewrite_internal_links,
     strip_html_comments,
@@ -122,7 +136,10 @@ class TestRewriteInternalLinks:
     def test_fragment_preserved(self):
         text = "[cgroups](/docs/concepts/architecture/cgroups.md#what-are-cgroups)"
         result = rewrite_internal_links(text)
-        assert "](https://kubernetes.io/docs/concepts/architecture/cgroups#what-are-cgroups)" in result
+        assert (
+            "](https://kubernetes.io/docs/concepts/architecture/cgroups#what-are-cgroups)"
+            in result
+        )
 
     def test_fragment_without_md_preserved(self):
         text = "[section](/docs/tasks/run-application/run-stateless-application-deployment/#scaling)"
@@ -150,11 +167,9 @@ class TestRewriteInternalLinks:
         assert "](https://kubernetes.io/docs/concepts/services)" in result
 
     def test_md_not_removed_from_middle_of_path(self):
-        # A path segment named "cmd" should not be mutilated.
         text = "[cmd](/docs/reference/cmd/kubectl/)"
         result = rewrite_internal_links(text)
         assert "cmd" in result
-        # The path does not end in .md, so nothing should be stripped.
         assert "/docs/reference/cmd/kubectl/" in result
 
     def test_empty_string(self):
@@ -224,15 +239,205 @@ class TestCleanBody:
 
 
 # ---------------------------------------------------------------------------
-# ParsedDocument.section_path
+# _decompose_path
+# ---------------------------------------------------------------------------
+
+
+class TestDecomposePath:
+    def test_source_tree_posix(self):
+        rel, ver = _decompose_path("content/en/docs/concepts/pods.md")
+        assert rel == "concepts/pods.md"
+        assert ver is None
+
+    def test_source_tree_nested(self):
+        rel, ver = _decompose_path("content/en/docs/concepts/architecture/nodes.md")
+        assert rel == "concepts/architecture/nodes.md"
+        assert ver is None
+
+    def test_downloaded_dataset_posix(self):
+        rel, ver = _decompose_path("data/raw/kubernetes/v1.29/concepts/pods.md")
+        assert rel == "concepts/pods.md"
+        assert ver == "v1.29"
+
+    def test_downloaded_dataset_nested(self):
+        rel, ver = _decompose_path("data/raw/kubernetes/v1.30/concepts/architecture/nodes.md")
+        assert rel == "concepts/architecture/nodes.md"
+        assert ver == "v1.30"
+
+    def test_downloaded_dataset_windows_backslash(self):
+        rel, ver = _decompose_path(r"data\raw\kubernetes\v1.29\concepts\pods.md")
+        assert rel == "concepts/pods.md"
+        assert ver == "v1.29"
+
+    def test_source_tree_windows_backslash(self):
+        rel, ver = _decompose_path(r"content\en\docs\concepts\architecture\nodes.md")
+        assert rel == "concepts/architecture/nodes.md"
+        assert ver is None
+
+    def test_absolute_downloaded_path(self):
+        # Absolute paths (from tmp_path in tests) still work if they contain
+        # the recognised segment anywhere in the path.
+        path = "/home/user/project/data/raw/kubernetes/v1.31/tasks/run.md"
+        rel, ver = _decompose_path(path)
+        assert rel == "tasks/run.md"
+        assert ver == "v1.31"
+
+    def test_absolute_source_tree_path(self):
+        path = "/home/user/website/content/en/docs/tutorials/hello.md"
+        rel, ver = _decompose_path(path)
+        assert rel == "tutorials/hello.md"
+        assert ver is None
+
+    def test_fallback_unrecognised_path(self):
+        rel, ver = _decompose_path("random/path/file.md")
+        assert isinstance(rel, str)
+        assert ver is None
+
+
+# ---------------------------------------------------------------------------
+# _build_url
+# ---------------------------------------------------------------------------
+
+
+class TestBuildUrl:
+    def test_source_tree_url(self):
+        url = _build_url("content/en/docs/concepts/pods.md")
+        assert url == "https://kubernetes.io/docs/concepts/pods"
+
+    def test_downloaded_dataset_url(self):
+        url = _build_url("data/raw/kubernetes/v1.29/concepts/pods.md")
+        assert url == "https://kubernetes.io/docs/concepts/pods"
+
+    def test_source_tree_and_dataset_produce_same_url(self):
+        url_src = _build_url("content/en/docs/concepts/architecture/nodes.md")
+        url_dl = _build_url("data/raw/kubernetes/v1.30/concepts/architecture/nodes.md")
+        assert url_src == url_dl
+
+    def test_no_md_suffix_in_url(self):
+        url = _build_url("data/raw/kubernetes/v1.29/concepts/pods.md")
+        assert not url.endswith(".md")
+
+    def test_no_version_in_url(self):
+        url = _build_url("data/raw/kubernetes/v1.29/concepts/pods.md")
+        assert "v1.29" not in url
+
+    def test_no_data_raw_in_url(self):
+        # The dataset storage path segments "data" and "raw" must not appear
+        # in the generated URL.  "kubernetes" is part of the hostname so it
+        # will always be present; we only check the URL path component.
+        url = _build_url("data/raw/kubernetes/v1.29/concepts/pods.md")
+        path = url.split("kubernetes.io", 1)[1]  # everything after the host
+        assert "data" not in path
+        assert "raw" not in path
+        assert "v1.29" not in path
+
+    def test_windows_path_downloaded_dataset(self):
+        url = _build_url(r"data\raw\kubernetes\v1.29\concepts\pods.md")
+        assert url == "https://kubernetes.io/docs/concepts/pods"
+
+    def test_windows_path_source_tree(self):
+        url = _build_url(r"content\en\docs\concepts\architecture\nodes.md")
+        assert url == "https://kubernetes.io/docs/concepts/architecture/nodes"
+
+    def test_nested_path_preserved(self):
+        url = _build_url("data/raw/kubernetes/v1.31/concepts/architecture/cgroups.md")
+        assert "concepts/architecture/cgroups" in url
+
+
+# ---------------------------------------------------------------------------
+# _build_section_path
+# ---------------------------------------------------------------------------
+
+
+class TestBuildSectionPath:
+    def test_source_tree_concepts(self):
+        result = _build_section_path("content/en/docs/concepts/architecture/cgroups.md", "About cgroup v2")
+        assert result == "Concepts > Architecture > About cgroup v2"
+
+    def test_downloaded_dataset_concepts(self):
+        result = _build_section_path(
+            "data/raw/kubernetes/v1.29/concepts/architecture/cgroups.md", "About cgroup v2"
+        )
+        assert result == "Concepts > Architecture > About cgroup v2"
+
+    def test_source_and_dataset_produce_same_breadcrumb(self):
+        src = _build_section_path("content/en/docs/tasks/run-app/deploy.md", "Deploy")
+        dl = _build_section_path("data/raw/kubernetes/v1.30/tasks/run-app/deploy.md", "Deploy")
+        assert src == dl
+
+    def test_no_data_in_breadcrumb(self):
+        result = _build_section_path("data/raw/kubernetes/v1.29/concepts/pods.md", "Pods")
+        assert "data" not in result.lower()
+        assert "raw" not in result.lower()
+        assert "kubernetes" not in result.lower()
+
+    def test_no_version_in_breadcrumb(self):
+        result = _build_section_path("data/raw/kubernetes/v1.29/concepts/pods.md", "Pods")
+        assert "v1.29" not in result
+
+    def test_tasks_prefix_resolved(self):
+        result = _build_section_path("content/en/docs/tasks/run-application/run.md", "Run")
+        assert result.startswith("Tasks")
+
+    def test_tutorials_prefix_resolved(self):
+        result = _build_section_path("content/en/docs/tutorials/hello.md", "Hello")
+        assert result.startswith("Tutorials")
+
+    def test_troubleshoot_prefix_resolved(self):
+        result = _build_section_path("content/en/docs/troubleshoot/faq.md", "FAQ")
+        assert result.startswith("Troubleshooting")
+
+    def test_unknown_top_level_dir_title_cased(self):
+        result = _build_section_path("content/en/docs/reference/api-overview.md", "API Overview")
+        assert "Reference" in result
+
+    def test_hyphenated_dir_title_cased(self):
+        result = _build_section_path("content/en/docs/set-up/install.md", "Install")
+        assert "Set Up" in result
+
+    def test_title_appended_as_last_crumb(self):
+        result = _build_section_path("content/en/docs/concepts/workloads/pods.md", "Pods")
+        assert result.endswith("Pods")
+
+    def test_missing_title_no_trailing_separator(self):
+        result = _build_section_path("content/en/docs/concepts/workloads/pods.md", "")
+        assert not result.endswith(" > ")
+        assert not result.endswith(">")
+
+    def test_no_content_en_docs_prefix_fallback(self):
+        result = _build_section_path("random/path/file.md", "Title")
+        assert isinstance(result, str)
+        assert "Title" in result
+
+    def test_windows_path_source_tree(self):
+        result = _build_section_path(
+            r"content\en\docs\concepts\architecture\nodes.md", "Nodes"
+        )
+        assert "Concepts" in result
+        assert "Nodes" in result
+
+    def test_windows_path_downloaded_dataset(self):
+        result = _build_section_path(
+            r"data\raw\kubernetes\v1.29\concepts\architecture\nodes.md", "Nodes"
+        )
+        assert "Concepts" in result
+        assert "Nodes" in result
+        assert "v1.29" not in result
+        assert "data" not in result.lower()
+
+
+# ---------------------------------------------------------------------------
+# ParsedDocument.section_path (via _build_section_path delegation)
 # ---------------------------------------------------------------------------
 
 
 class TestSectionPath:
     def _make_doc(self, doc_path: str, title: str = "") -> ParsedDocument:
+        rel, _ver = _decompose_path(doc_path)
         return ParsedDocument(
             version="v1.29",
             doc_path=doc_path,
+            source_rel_path=rel,
             url="https://kubernetes.io/docs/example",
             title=title,
         )
@@ -271,19 +476,24 @@ class TestSectionPath:
         assert not doc.section_path.endswith(">")
 
     def test_no_content_en_docs_prefix(self):
-        # Fallback: path without the expected prefix still produces a result
         doc = self._make_doc("random/path/file.md", "Title")
         result = doc.section_path
         assert isinstance(result, str)
         assert "Title" in result
 
     def test_windows_path_handled(self):
-        # Simulate a path with Windows separators stored as a string
+        doc = self._make_doc(r"content\en\docs\concepts\architecture\nodes.md", "Nodes")
+        result = doc.section_path
+        assert "Concepts" in result
+        assert "Nodes" in result
+
+    def test_downloaded_dataset_path_no_data_in_breadcrumb(self):
         doc = self._make_doc(
-            r"content\en\docs\concepts\architecture\nodes.md", "Nodes"
+            "data/raw/kubernetes/v1.29/concepts/architecture/nodes.md", "Nodes"
         )
         result = doc.section_path
-        # Should contain "Concepts" (after normalising backslashes via Path)
+        assert "data" not in result.lower()
+        assert "v1.29" not in result
         assert "Concepts" in result
         assert "Nodes" in result
 
@@ -295,7 +505,6 @@ class TestSectionPath:
 
 class TestParseMarkdownFile:
     def _write(self, tmp_path: Path, rel: str, content: str) -> Path:
-        """Write *content* to a file at *tmp_path / rel*, creating parents."""
         target = tmp_path / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
@@ -321,6 +530,26 @@ class TestParseMarkdownFile:
         doc = parse_markdown_file(str(p), "v1.31")
         assert doc.version == "v1.31"
 
+    # -- source_rel_path -----------------------------------------------------
+
+    def test_source_rel_path_source_tree_layout(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "content/en/docs/concepts/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        doc = parse_markdown_file(str(p), "v1.29")
+        assert doc.source_rel_path == "concepts/pods.md"
+
+    def test_source_rel_path_downloaded_layout(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.29/concepts/workloads/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        doc = parse_markdown_file(str(p), "v1.29")
+        assert doc.source_rel_path == "concepts/workloads/pods.md"
+
     # -- title extraction ----------------------------------------------------
 
     def test_title_extracted_from_front_matter(self, tmp_path: Path):
@@ -342,7 +571,6 @@ class TestParseMarkdownFile:
         assert doc.title == ""
 
     def test_null_title_treated_as_empty(self, tmp_path: Path):
-        # YAML `title:` with no value parses as None in python-frontmatter
         p = self._write(
             tmp_path,
             "content/en/docs/concepts/pods.md",
@@ -411,7 +639,7 @@ class TestParseMarkdownFile:
         doc = parse_markdown_file(str(p), "v1.29")
         assert doc.body == ""
 
-    # -- URL generation ------------------------------------------------------
+    # -- URL generation – source-tree layout ---------------------------------
 
     def test_url_contains_kubernetes_io(self, tmp_path: Path):
         p = self._write(
@@ -449,9 +677,54 @@ class TestParseMarkdownFile:
         doc = parse_markdown_file(str(p), "v1.29")
         assert "content/en/docs" not in doc.url
 
+    # -- URL generation – downloaded-dataset layout --------------------------
+
+    def test_downloaded_path_url_correct(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.29/concepts/workloads/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        doc = parse_markdown_file(str(p), "v1.29")
+        assert doc.url == "https://kubernetes.io/docs/concepts/workloads/pods"
+
+    def test_downloaded_path_url_no_version(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.29/concepts/workloads/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        doc = parse_markdown_file(str(p), "v1.29")
+        assert "v1.29" not in doc.url
+
+    def test_downloaded_path_url_no_data_raw(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.29/concepts/workloads/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        doc = parse_markdown_file(str(p), "v1.29")
+        assert "data" not in doc.url
+        assert "raw" not in doc.url
+
+    def test_source_and_downloaded_paths_produce_same_url(self, tmp_path: Path):
+        p_src = self._write(
+            tmp_path,
+            "content/en/docs/concepts/architecture/nodes.md",
+            "---\ntitle: Nodes\n---\nBody.",
+        )
+        p_dl = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.30/concepts/architecture/nodes.md",
+            "---\ntitle: Nodes\n---\nBody.",
+        )
+        doc_src = parse_markdown_file(str(p_src), "v1.29")
+        doc_dl = parse_markdown_file(str(p_dl), "v1.30")
+        assert doc_src.url == doc_dl.url
+
     # -- section_path via full round-trip ------------------------------------
 
-    def test_section_path_via_round_trip(self, tmp_path: Path):
+    def test_section_path_via_round_trip_source_tree(self, tmp_path: Path):
         p = self._write(
             tmp_path,
             "content/en/docs/concepts/architecture/cgroups.md",
@@ -460,6 +733,18 @@ class TestParseMarkdownFile:
         doc = parse_markdown_file(str(p), "v1.29")
         assert "Concepts" in doc.section_path
         assert "About cgroup v2" in doc.section_path
+
+    def test_section_path_via_round_trip_downloaded(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.29/concepts/architecture/cgroups.md",
+            "---\ntitle: About cgroup v2\n---\nBody.",
+        )
+        doc = parse_markdown_file(str(p), "v1.29")
+        assert "Concepts" in doc.section_path
+        assert "About cgroup v2" in doc.section_path
+        assert "v1.29" not in doc.section_path
+        assert "data" not in doc.section_path.lower()
 
     def test_section_path_no_title_still_valid(self, tmp_path: Path):
         p = self._write(
@@ -470,3 +755,61 @@ class TestParseMarkdownFile:
         doc = parse_markdown_file(str(p), "v1.29")
         assert "Tasks" in doc.section_path
         assert isinstance(doc.section_path, str)
+
+
+# ---------------------------------------------------------------------------
+# parse_downloaded_file
+# ---------------------------------------------------------------------------
+
+
+class TestParseDownloadedFile:
+    def _write(self, tmp_path: Path, rel: str, content: str) -> Path:
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    def test_version_extracted_from_path(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.29/concepts/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        doc = parse_downloaded_file(str(p))
+        assert doc.version == "v1.29"
+
+    def test_version_extracted_v1_31(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.31/tasks/run.md",
+            "---\ntitle: Run\n---\nBody.",
+        )
+        doc = parse_downloaded_file(str(p))
+        assert doc.version == "v1.31"
+
+    def test_url_correct(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.30/concepts/workloads/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        doc = parse_downloaded_file(str(p))
+        assert doc.url == "https://kubernetes.io/docs/concepts/workloads/pods"
+
+    def test_non_dataset_path_raises(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "content/en/docs/concepts/pods.md",
+            "---\ntitle: Pods\n---\nBody.",
+        )
+        with pytest.raises(ValueError, match="Cannot extract version"):
+            parse_downloaded_file(str(p))
+
+    def test_source_rel_path_set(self, tmp_path: Path):
+        p = self._write(
+            tmp_path,
+            "data/raw/kubernetes/v1.29/tasks/run-app/deploy.md",
+            "---\ntitle: Deploy\n---\nBody.",
+        )
+        doc = parse_downloaded_file(str(p))
+        assert doc.source_rel_path == "tasks/run-app/deploy.md"

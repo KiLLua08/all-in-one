@@ -10,6 +10,12 @@ version_map
   - resolve_branch raises ValueError for an unknown version
   - SUPPORTED_VERSIONS contains the expected labels
 
+DownloadResult
+  - complete is True when failed == 0
+  - complete is False when failed > 0
+  - record_failure increments counter and appends path/reason
+  - summary() reflects correct status and counts
+
 downloader._get_docs_tree_sha
   - happy path: traverses top → content → en → docs
   - raises ValueError when 'content' is absent from the top-level tree
@@ -17,7 +23,7 @@ downloader._get_docs_tree_sha
 
 downloader._list_markdown_files
   - yields only .md files
-  - logs a warning when the tree is truncated
+  - raises ValueError (not just warns) when the tree is truncated
 
 downloader._raw_url
   - produces the expected raw.githubusercontent.com URL
@@ -26,30 +32,43 @@ downloader._download_file
   - downloads and writes the file when it does not exist
   - skips existing file when force=False
   - overwrites existing file when force=True
+  - uses a .tmp file for atomic write; .tmp is removed on failure
   - propagates HTTPError after retries
 
+downloader._get_bytes_with_retry
+  - retries on HTTP 503, then succeeds
+  - retries on URLError, then succeeds
+  - raises after max retries exhausted
+  - 404 raises immediately without retry
+
 downloader.download_version
+  - returns DownloadResult, not a plain tuple
   - creates the correct version directory
   - writes each Markdown file at the expected path
   - preserves nested directory structure
-  - skips existing files (force=False)
+  - skips existing files (force=False) → result.skipped incremented
   - force=True redownloads existing files
-  - logs an error and continues when a single file download fails
+  - failed file is recorded in result.failed_paths
+  - failed download does not set result.complete
+  - result.complete is True when all files succeed
+  - partial failure: some downloaded, some failed
   - raises ValueError for an unknown version
+  - raises ValueError for a truncated tree response
 
 downloader.main (CLI)
   - --versions parses correctly
   - --output sets the output directory
   - --force is forwarded
+  - returns 0 when every version is complete
   - returns 1 on ValueError (bad version)
-  - returns 0 on success
-  - returns 1 on network failure
+  - returns 1 on network failure during tree resolution
+  - returns 1 when any version has failed files (incomplete result)
+  - returns 1 when one version fails and another succeeds (partial)
 """
 
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
@@ -57,6 +76,7 @@ from urllib.error import HTTPError, URLError
 import pytest
 
 from all_in_one.ingestion import downloader as dl
+from all_in_one.ingestion.downloader import DownloadResult
 from all_in_one.ingestion.version_map import (
     SUPPORTED_VERSIONS,
     VERSION_BRANCH_MAP,
@@ -69,7 +89,6 @@ from all_in_one.ingestion.version_map import (
 
 
 def _make_tree_response(entries: list[dict]) -> bytes:
-    """Serialise a minimal GitHub Git Trees API response."""
     return json.dumps({"tree": entries, "truncated": False}).encode()
 
 
@@ -78,35 +97,24 @@ def _make_truncated_tree_response(entries: list[dict]) -> bytes:
 
 
 def _make_top_tree_response() -> bytes:
-    """Minimal top-level tree with a 'content' entry."""
     return json.dumps(
-        {
-            "tree": [{"path": "content", "type": "tree", "sha": "sha-content"}],
-            "truncated": False,
-        }
+        {"tree": [{"path": "content", "type": "tree", "sha": "sha-content"}], "truncated": False}
     ).encode()
 
 
 def _make_content_tree_response() -> bytes:
     return json.dumps(
-        {
-            "tree": [{"path": "en", "type": "tree", "sha": "sha-en"}],
-            "truncated": False,
-        }
+        {"tree": [{"path": "en", "type": "tree", "sha": "sha-en"}], "truncated": False}
     ).encode()
 
 
 def _make_en_tree_response() -> bytes:
     return json.dumps(
-        {
-            "tree": [{"path": "docs", "type": "tree", "sha": "sha-docs"}],
-            "truncated": False,
-        }
+        {"tree": [{"path": "docs", "type": "tree", "sha": "sha-docs"}], "truncated": False}
     ).encode()
 
 
 def _mock_urlopen_response(body: bytes, status: int = 200):
-    """Return a context-manager mock whose .read() returns *body*."""
     resp = MagicMock()
     resp.read.return_value = body
     resp.status = status
@@ -151,6 +159,54 @@ class TestVersionMap:
         for value in VERSION_BRANCH_MAP.values():
             assert value.startswith("dev-"), f"{value!r} should start with 'dev-'"
 
+    def test_all_three_verified_versions_present(self):
+        for v in ("v1.29", "v1.30", "v1.31"):
+            assert v in VERSION_BRANCH_MAP, f"{v} missing from VERSION_BRANCH_MAP"
+
+
+# ---------------------------------------------------------------------------
+# DownloadResult
+# ---------------------------------------------------------------------------
+
+
+class TestDownloadResult:
+    def test_complete_when_no_failures(self):
+        r = DownloadResult(version="v1.29", downloaded=5, skipped=2, failed=0)
+        assert r.complete is True
+
+    def test_incomplete_when_failures(self):
+        r = DownloadResult(version="v1.29", downloaded=5, skipped=0, failed=1)
+        assert r.complete is False
+
+    def test_record_failure_increments_counter(self):
+        r = DownloadResult(version="v1.29")
+        r.record_failure("concepts/pods.md", "HTTP 404")
+        assert r.failed == 1
+
+    def test_record_failure_appends_path(self):
+        r = DownloadResult(version="v1.29")
+        r.record_failure("concepts/pods.md", "HTTP 404")
+        assert ("concepts/pods.md", "HTTP 404") in r.failed_paths
+
+    def test_record_multiple_failures(self):
+        r = DownloadResult(version="v1.29")
+        r.record_failure("a.md", "err1")
+        r.record_failure("b.md", "err2")
+        assert r.failed == 2
+        assert len(r.failed_paths) == 2
+
+    def test_summary_complete(self):
+        r = DownloadResult(version="v1.29", downloaded=10, skipped=5, failed=0)
+        s = r.summary()
+        assert "complete" in s.lower()
+        assert "v1.29" in s
+
+    def test_summary_incomplete(self):
+        r = DownloadResult(version="v1.29", downloaded=8, skipped=0, failed=2)
+        s = r.summary()
+        assert "incomplete" in s.upper() or "INCOMPLETE" in s
+        assert "2" in s
+
 
 # ---------------------------------------------------------------------------
 # _get_docs_tree_sha
@@ -159,7 +215,6 @@ class TestVersionMap:
 
 class TestGetDocsTreeSha:
     def _make_side_effects(self) -> list:
-        """Return urlopen side-effects for the three-step tree traversal."""
         return [
             _mock_urlopen_response(_make_top_tree_response()),
             _mock_urlopen_response(_make_content_tree_response()),
@@ -174,7 +229,6 @@ class TestGetDocsTreeSha:
 
     @patch("all_in_one.ingestion.downloader.urlopen")
     def test_missing_content_dir_raises(self, mock_urlopen):
-        # Top-level tree has no 'content' entry
         empty_top = json.dumps({"tree": [], "truncated": False}).encode()
         mock_urlopen.return_value = _mock_urlopen_response(empty_top)
         with pytest.raises(ValueError, match="'content' directory not found"):
@@ -182,7 +236,6 @@ class TestGetDocsTreeSha:
 
     @patch("all_in_one.ingestion.downloader.urlopen")
     def test_missing_docs_dir_raises(self, mock_urlopen):
-        # en tree exists but has no 'docs' entry
         no_docs_en = json.dumps(
             {"tree": [{"path": "other", "type": "tree", "sha": "sha-x"}], "truncated": False}
         ).encode()
@@ -209,9 +262,7 @@ class TestListMarkdownFiles:
             {"path": "concepts/image.png", "type": "blob", "sha": "ccc"},
             {"path": "concepts", "type": "tree", "sha": "ddd"},
         ]
-        mock_urlopen.return_value = _mock_urlopen_response(
-            _make_tree_response(tree_entries)
-        )
+        mock_urlopen.return_value = _mock_urlopen_response(_make_tree_response(tree_entries))
         result = list(dl._list_markdown_files("sha-docs"))
         assert result == ["concepts/pods.md", "concepts/services.md"]
 
@@ -222,14 +273,27 @@ class TestListMarkdownFiles:
         assert result == []
 
     @patch("all_in_one.ingestion.downloader.urlopen")
-    def test_truncated_tree_emits_warning(self, mock_urlopen, caplog):
+    def test_truncated_tree_raises_value_error(self, mock_urlopen):
+        """A truncated response must raise, not silently accept an incomplete list."""
         tree_entries = [{"path": "concepts/pods.md", "type": "blob", "sha": "aaa"}]
         mock_urlopen.return_value = _mock_urlopen_response(
             _make_truncated_tree_response(tree_entries)
         )
-        with caplog.at_level(logging.WARNING, logger="all_in_one.ingestion.downloader"):
+        with pytest.raises(ValueError, match="truncated"):
             list(dl._list_markdown_files("sha-docs"))
-        assert any("truncated" in r.message.lower() for r in caplog.records)
+
+    @patch("all_in_one.ingestion.downloader.urlopen")
+    def test_truncated_error_message_is_actionable(self, mock_urlopen):
+        """The error message should guide the user toward a resolution."""
+        mock_urlopen.return_value = _mock_urlopen_response(
+            _make_truncated_tree_response([])
+        )
+        with pytest.raises(ValueError) as exc_info:
+            list(dl._list_markdown_files("sha-docs"))
+        msg = str(exc_info.value)
+        assert "truncated" in msg.lower()
+        # Should mention the SHA so the user knows which tree failed.
+        assert "sha-docs" in msg
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +364,27 @@ class TestDownloadFile:
         with pytest.raises(HTTPError):
             dl._download_file("dev-1.29", "missing.md", dest, force=False)
 
+    @patch("all_in_one.ingestion.downloader.urlopen")
+    def test_tmp_file_removed_on_failure(self, mock_urlopen, tmp_path):
+        """If the download raises, the .tmp sibling must not remain on disk."""
+        mock_urlopen.side_effect = URLError("network gone")
+        dest = tmp_path / "pods.md"
+        with pytest.raises(URLError):
+            dl._download_file("dev-1.29", "pods.md", dest, force=False)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        assert not tmp.exists()
+
+    @patch("all_in_one.ingestion.downloader.urlopen")
+    def test_existing_file_untouched_when_download_fails(self, mock_urlopen, tmp_path):
+        """A cached file must survive a failed force-redownload attempt."""
+        dest = tmp_path / "pods.md"
+        dest.write_bytes(b"good cached content")
+        mock_urlopen.side_effect = URLError("network gone")
+        with pytest.raises(URLError):
+            dl._download_file("dev-1.29", "pods.md", dest, force=True)
+        # The original file must be intact.
+        assert dest.read_bytes() == b"good cached content"
+
 
 # ---------------------------------------------------------------------------
 # _get_bytes_with_retry
@@ -350,32 +435,14 @@ class TestGetBytesWithRetry:
 # ---------------------------------------------------------------------------
 
 
-def _patch_downloader(
-    md_files: list[str],
-    file_content: bytes = b"# Doc\ncontent",
-    tree_sha: str = "sha-docs",
-):
-    """Return a context manager that patches the three I/O helpers used by download_version."""
-
-    def _inner(func):
-        import functools
-
-        @functools.wraps(func)
-        def wrapper(*args, **kwargs):
-            with (
-                patch.object(dl, "_get_docs_tree_sha", return_value=tree_sha),
-                patch.object(dl, "_list_markdown_files", return_value=iter(md_files)),
-                patch.object(dl, "_download_file", return_value=True) as mock_dl,
-            ):
-                kwargs["mock_dl"] = mock_dl
-                return func(*args, **kwargs)
-
-        return wrapper
-
-    return _inner
-
-
 class TestDownloadVersion:
+    @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
+    @patch.object(dl, "_list_markdown_files", return_value=iter(["concepts/pods.md"]))
+    @patch.object(dl, "_download_file", return_value=True)
+    def test_returns_download_result(self, mock_dl, mock_list, mock_sha, tmp_path):
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert isinstance(result, DownloadResult)
+
     @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
     @patch.object(dl, "_list_markdown_files", return_value=iter(["concepts/pods.md"]))
     @patch.object(dl, "_download_file", return_value=True)
@@ -395,24 +462,21 @@ class TestDownloadVersion:
     @patch.object(
         dl,
         "_list_markdown_files",
-        return_value=iter(
-            ["concepts/pods.md", "concepts/architecture/nodes.md", "tasks/foo.md"]
-        ),
+        return_value=iter(["concepts/pods.md", "concepts/architecture/nodes.md", "tasks/foo.md"]),
     )
     @patch.object(dl, "_download_file", return_value=True)
     def test_nested_directories_handled(self, mock_dl, mock_list, mock_sha, tmp_path):
         dl.download_version("v1.29", output_root=tmp_path)
-        calls = mock_dl.call_args_list
-        paths_called = [c.args[1] for c in calls]
+        paths_called = [c.args[1] for c in mock_dl.call_args_list]
         assert "concepts/architecture/nodes.md" in paths_called
 
     @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
     @patch.object(dl, "_list_markdown_files", return_value=iter(["concepts/pods.md"]))
-    @patch.object(dl, "_download_file", return_value=False)  # skipped
+    @patch.object(dl, "_download_file", return_value=False)
     def test_skipped_files_counted(self, mock_dl, mock_list, mock_sha, tmp_path):
-        downloaded, skipped = dl.download_version("v1.29", output_root=tmp_path)
-        assert downloaded == 0
-        assert skipped == 1
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert result.downloaded == 0
+        assert result.skipped == 1
 
     @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
     @patch.object(
@@ -420,9 +484,9 @@ class TestDownloadVersion:
     )
     @patch.object(dl, "_download_file", return_value=True)
     def test_downloaded_files_counted(self, mock_dl, mock_list, mock_sha, tmp_path):
-        downloaded, skipped = dl.download_version("v1.29", output_root=tmp_path)
-        assert downloaded == 2
-        assert skipped == 0
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert result.downloaded == 2
+        assert result.skipped == 0
 
     @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
     @patch.object(
@@ -436,30 +500,77 @@ class TestDownloadVersion:
 
     @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
     @patch.object(dl, "_list_markdown_files", return_value=iter(["concepts/pods.md"]))
+    @patch.object(dl, "_download_file", side_effect=URLError("network error"))
+    def test_single_file_failure_recorded(self, mock_dl, mock_list, mock_sha, tmp_path):
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert result.failed == 1
+        assert len(result.failed_paths) == 1
+        assert result.failed_paths[0][0] == "concepts/pods.md"
+
+    @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
+    @patch.object(dl, "_list_markdown_files", return_value=iter(["concepts/pods.md"]))
+    @patch.object(dl, "_download_file", side_effect=URLError("network error"))
+    def test_single_file_failure_marks_incomplete(self, mock_dl, mock_list, mock_sha, tmp_path):
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert result.complete is False
+
+    @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
     @patch.object(
-        dl,
-        "_download_file",
-        side_effect=URLError("network error"),
+        dl, "_list_markdown_files", return_value=iter(["concepts/pods.md", "tasks/bar.md"])
     )
-    def test_single_file_failure_continues(self, mock_dl, mock_list, mock_sha, tmp_path, caplog):
-        with caplog.at_level(logging.ERROR, logger="all_in_one.ingestion.downloader"):
-            downloaded, _skipped = dl.download_version("v1.29", output_root=tmp_path)
-        assert downloaded == 0
-        assert any("Failed" in r.message for r in caplog.records)
+    @patch.object(dl, "_download_file", side_effect=[True, URLError("fail")])
+    def test_partial_failure_counts_correctly(self, mock_dl, mock_list, mock_sha, tmp_path):
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert result.downloaded == 1
+        assert result.failed == 1
+        assert result.complete is False
+
+    @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
+    @patch.object(
+        dl, "_list_markdown_files", return_value=iter(["concepts/pods.md", "tasks/bar.md"])
+    )
+    @patch.object(dl, "_download_file", return_value=True)
+    def test_all_files_complete_marks_complete(self, mock_dl, mock_list, mock_sha, tmp_path):
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert result.complete is True
 
     def test_unknown_version_raises(self, tmp_path):
         with pytest.raises(ValueError, match="Unknown version"):
             dl.download_version("v9.99", output_root=tmp_path)
 
     @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
+    @patch.object(dl, "_download_file", return_value=True)
+    def test_truncated_tree_raises_value_error(self, mock_dl, mock_sha, tmp_path):
+        """A truncated tree must propagate as ValueError, not produce partial results."""
+        with (
+            patch.object(dl, "_list_markdown_files", side_effect=ValueError("truncated")),
+            pytest.raises(ValueError, match="truncated"),
+        ):
+            dl.download_version("v1.29", output_root=tmp_path)
+
+    @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
     @patch.object(dl, "_list_markdown_files", return_value=iter(["concepts/pods.md"]))
     @patch.object(dl, "_download_file", return_value=True)
     def test_does_not_mix_versions(self, mock_dl, mock_list, mock_sha, tmp_path):
-        """Files for v1.29 must land under v1.29/, not v1.30/."""
         dl.download_version("v1.29", output_root=tmp_path)
         for c in mock_dl.call_args_list:
             dest: Path = c.args[2]
             assert "v1.29" in dest.parts
+
+    @patch.object(dl, "_get_docs_tree_sha", return_value="sha-docs")
+    @patch.object(
+        dl,
+        "_list_markdown_files",
+        return_value=iter(["concepts/pods.md"]),
+    )
+    @patch.object(dl, "_download_file", side_effect=HTTPError(
+        url="http://x", code=404, msg="Not Found", hdrs=None, fp=None
+    ))
+    def test_http_error_reason_recorded(self, mock_dl, mock_list, mock_sha, tmp_path):
+        result = dl.download_version("v1.29", output_root=tmp_path)
+        assert result.failed == 1
+        _path, reason = result.failed_paths[0]
+        assert "404" in reason
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +590,6 @@ class TestParserIntegration:
     def test_downloaded_file_parseable(self, mock_list, mock_sha, tmp_path):
         from all_in_one.ingestion.parser import parse_markdown_file
 
-        # Simulate what _download_file actually does: write content to disk.
         md_content = (
             b"---\ntitle: Pods\nweight: 10\n---\n"
             b"A *Pod* is the smallest deployable unit.\n"
@@ -497,6 +607,37 @@ class TestParserIntegration:
         assert ".md" not in doc.body
         assert doc.front_matter["weight"] == 10
 
+    def test_downloaded_file_url_correct(self, tmp_path):
+        """URL from a downloaded-layout path must match the source-layout URL."""
+        from all_in_one.ingestion.parser import parse_markdown_file
+
+        md_content = b"---\ntitle: Nodes\n---\nContent."
+
+        # Simulate the path the downloader actually writes.
+        dest = tmp_path / "data" / "raw" / "kubernetes" / "v1.29" / "concepts" / "architecture" / "nodes.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(md_content)
+
+        doc = parse_markdown_file(str(dest), "v1.29")
+        assert doc.url == "https://kubernetes.io/docs/concepts/architecture/nodes"
+        assert "data" not in doc.url
+        assert "v1.29" not in doc.url
+
+    def test_downloaded_file_section_path_correct(self, tmp_path):
+        """Section breadcrumb must not include data/raw/kubernetes or version."""
+        from all_in_one.ingestion.parser import parse_markdown_file
+
+        md_content = b"---\ntitle: Nodes\n---\nContent."
+        dest = tmp_path / "data" / "raw" / "kubernetes" / "v1.30" / "concepts" / "architecture" / "nodes.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(md_content)
+
+        doc = parse_markdown_file(str(dest), "v1.30")
+        assert "Concepts" in doc.section_path
+        assert "Nodes" in doc.section_path
+        assert "data" not in doc.section_path.lower()
+        assert "v1.30" not in doc.section_path
+
 
 # ---------------------------------------------------------------------------
 # CLI – main()
@@ -504,20 +645,35 @@ class TestParserIntegration:
 
 
 class TestCLI:
-    @patch.object(dl, "download_version", return_value=(10, 2))
+    def _complete_result(self, version: str = "v1.29") -> DownloadResult:
+        return DownloadResult(version=version, downloaded=10, skipped=2, failed=0)
+
+    def _incomplete_result(self, version: str = "v1.29") -> DownloadResult:
+        r = DownloadResult(version=version, downloaded=8, skipped=0, failed=2)
+        r.record_failure("concepts/pods.md", "HTTP 404")
+        r.record_failure("tasks/run.md", "URLError")
+        return r
+
+    @patch.object(dl, "download_version")
     def test_single_version_success(self, mock_dv, tmp_path, capsys):
+        mock_dv.return_value = self._complete_result()
         rc = dl.main(["--versions", "v1.29", "--output", str(tmp_path)])
         assert rc == 0
         mock_dv.assert_called_once_with("v1.29", output_root=tmp_path, force=False)
 
-    @patch.object(dl, "download_version", return_value=(5, 0))
-    def test_multiple_versions(self, mock_dv, tmp_path):
+    @patch.object(dl, "download_version")
+    def test_multiple_versions_all_complete(self, mock_dv, tmp_path):
+        mock_dv.side_effect = [
+            self._complete_result("v1.29"),
+            self._complete_result("v1.30"),
+        ]
         rc = dl.main(["--versions", "v1.29", "v1.30", "--output", str(tmp_path)])
         assert rc == 0
         assert mock_dv.call_count == 2
 
-    @patch.object(dl, "download_version", return_value=(3, 1))
+    @patch.object(dl, "download_version")
     def test_force_flag_forwarded(self, mock_dv, tmp_path):
+        mock_dv.return_value = self._complete_result()
         dl.main(["--versions", "v1.29", "--output", str(tmp_path), "--force"])
         _, kwargs = mock_dv.call_args
         assert kwargs["force"] is True
@@ -532,9 +688,27 @@ class TestCLI:
         rc = dl.main(["--versions", "v1.29", "--output", str(tmp_path)])
         assert rc == 1
 
-    @patch.object(dl, "download_version", side_effect=[ValueError("bad"), (5, 0)])
+    @patch.object(dl, "download_version")
+    def test_incomplete_result_returns_exit_code_1(self, mock_dv, tmp_path):
+        """A result with failed files must cause exit code 1."""
+        mock_dv.return_value = self._incomplete_result()
+        rc = dl.main(["--versions", "v1.29", "--output", str(tmp_path)])
+        assert rc == 1
+
+    @patch.object(dl, "download_version")
     def test_partial_failure_returns_exit_code_1(self, mock_dv, tmp_path):
-        """One bad version + one good version → non-zero exit."""
+        """One complete version + one incomplete version → exit code 1."""
+        mock_dv.side_effect = [
+            self._complete_result("v1.29"),
+            self._incomplete_result("v1.30"),
+        ]
+        rc = dl.main(["--versions", "v1.29", "v1.30", "--output", str(tmp_path)])
+        assert rc == 1
+
+    @patch.object(dl, "download_version")
+    def test_one_bad_version_one_good_returns_exit_code_1(self, mock_dv, tmp_path):
+        """ValueError for one version + success for another → exit code 1."""
+        mock_dv.side_effect = [ValueError("bad"), self._complete_result("v1.30")]
         rc = dl.main(["--versions", "v9.99", "v1.30", "--output", str(tmp_path)])
         assert rc == 1
 
@@ -543,8 +717,16 @@ class TestCLI:
             dl.main([])
         assert exc_info.value.code != 0
 
-    @patch.object(dl, "download_version", return_value=(0, 10))
-    def test_output_printed(self, mock_dv, tmp_path, capsys):
+    @patch.object(dl, "download_version")
+    def test_summary_printed_to_stdout(self, mock_dv, tmp_path, capsys):
+        mock_dv.return_value = self._complete_result()
         dl.main(["--versions", "v1.29", "--output", str(tmp_path)])
         out = capsys.readouterr().out
         assert "v1.29" in out
+
+    @patch.object(dl, "download_version")
+    def test_incomplete_summary_printed(self, mock_dv, tmp_path, capsys):
+        mock_dv.return_value = self._incomplete_result()
+        dl.main(["--versions", "v1.29", "--output", str(tmp_path)])
+        out = capsys.readouterr().out
+        assert "INCOMPLETE" in out or "incomplete" in out.lower()

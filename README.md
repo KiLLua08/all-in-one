@@ -56,7 +56,27 @@ python -m all_in_one.ingestion.downloader --versions v1.29 --output data\raw\kub
 
 Files are saved under `data/raw/kubernetes/{version}/` preserving the original directory hierarchy. The `data/` directory is excluded from Git (see `.gitignore`); a future DVC phase will manage data provenance.
 
-Supported versions: **v1.29**, **v1.30**, **v1.31**. See `src/all_in_one/ingestion/version_map.py` to add more.
+Supported versions: **v1.29**, **v1.30**, **v1.31** — all verified against `github.com/kubernetes/website` on 2025-07-20. See `src/all_in_one/ingestion/version_map.py` to add more.
+
+The CLI exits with code **1** if any file fails to download after retries. A partial download preserves already-fetched files; re-running without `--force` will only retry failed files.
+
+## Parsing Downloaded Documentation
+
+Downloaded files can be passed directly to the parser. Both the source-tree layout (`content/en/docs/…`) and the downloaded-dataset layout (`data/raw/kubernetes/{version}/…`) are recognised; both produce identical canonical URLs.
+
+```python
+from all_in_one.ingestion.parser import parse_markdown_file, parse_downloaded_file
+
+# Using an explicit version
+doc = parse_markdown_file("data/raw/kubernetes/v1.29/concepts/workloads/pods.md", "v1.29")
+print(doc.url)          # https://kubernetes.io/docs/concepts/workloads/pods
+print(doc.section_path) # Concepts > Workloads > Pods
+print(doc.source_rel_path)  # concepts/workloads/pods.md
+
+# Version extracted automatically from path
+doc = parse_downloaded_file("data/raw/kubernetes/v1.29/concepts/workloads/pods.md")
+print(doc.version)      # v1.29
+```
 
 ## Running Tests
 
