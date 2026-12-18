@@ -665,3 +665,32 @@ Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
 - **Local-mode caveat** — embedded Qdrant accepts but ignores payload
   indexes; the `version` payload index is still created for future
   server-mode use, and version filtering works correctly without it.
+
+---
+
+## Phase 5.4: Indexing Pipeline and CLI
+
+**Added:** `src/all_in_one/indexing/indexer.py` — `index_version()` +
+`IndexResult` + CLI (`python -m all_in_one.indexing.indexer --versions ...`).
+
+### Concepts introduced
+
+- **Streaming batch pipeline** — `iter_chunk_records()` feeds records in
+  `config.batch_size` chunks; each batch is version-checked, embedded,
+  point-built, and upserted before the next is read. Only one batch of
+  texts/vectors/points plus the `expected_ids` set is held in memory.
+- **Version isolation** — every record's `version` must equal the requested
+  label (`ValueError` otherwise); nothing is skipped or relabeled.
+- **Failure safety** — `delete_stale()` runs only after the whole input is
+  consumed and all batches upserted. Embed/vector-count/point/upsert
+  failures are wrapped in `IndexingError` (original as `__cause__`) and
+  propagate without cleanup. Empty input raises unless `allow_empty=True`,
+  which then clears only that version via `delete_stale(version, set(),
+  allow_empty=True)`.
+- **Shared resources** — the CLI builds one `SentenceTransformerEmbedder` and
+  one `QdrantStore` for all requested versions (model loads at most once) and
+  closes the store in `finally`.
+- **Qdrant local-mode normalization** — embedded Qdrant L2-normalizes vectors
+  at storage time (verified: `[3,4,0,0]` is stored as `[0.6,0.8,0,0]`).
+  Harmless here because `bge-small` embeddings are already unit-normalized,
+  but tests must use unit-norm fake vectors to observe pairing.
