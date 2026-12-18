@@ -42,6 +42,7 @@ from qdrant_client.http.models import (
     MatchValue,
     PayloadSchemaType,
     PointStruct,
+    ScoredPoint,
     VectorParams,
 )
 
@@ -354,6 +355,72 @@ class QdrantStore:
                 exact=True,
             ).count
         )
+
+    def validate_collection_compatibility(self) -> None:
+        """Read-only check that the index matches :class:`IndexConfig`.
+
+        Verifies, without creating, writing, or modifying anything:
+
+        - the configured collection exists;
+        - the sidecar manifest exists, is readable JSON, and its
+          ``embedding_model`` / ``embedding_dimensions`` / ``distance`` /
+          ``collection_name`` all match the current config;
+        - the live collection's vector size and distance match the config.
+
+        Raises:
+            CollectionCompatibilityError: on a missing collection, missing
+                or unreadable manifest, or any config/manifest/collection
+                mismatch.
+        """
+        name = self._config.collection_name
+        if not self._client.collection_exists(name):
+            raise CollectionCompatibilityError(
+                f"collection {name!r} does not exist"
+            )
+        manifest = self._read_manifest()
+        if manifest is None:
+            raise CollectionCompatibilityError(
+                f"collection {name!r} exists but no index manifest was "
+                f"found at {self.manifest_path}; refusing to query an "
+                "unverified collection"
+            )
+        self._check_manifest_compatible(manifest)
+        self._validate_existing_collection()
+
+    def collection_exists(self) -> bool:
+        """Return ``True`` when the configured collection exists."""
+        return bool(
+            self._client.collection_exists(self._config.collection_name)
+        )
+
+    def search(
+        self,
+        vector: list[float],
+        *,
+        version: str | None = None,
+        limit: int = 10,
+    ) -> list[ScoredPoint]:
+        """Run a dense vector search, optionally filtered by payload version.
+
+        The version filter is applied inside Qdrant's query — results from
+        other versions are never retrieved.  *vector* is validated for
+        dimensionality and finiteness before searching.  Returns scored
+        points ordered by descending similarity (empty list when nothing
+        matches).
+        """
+        values = self._validate_vector(vector, context="search")
+        query_filter = (
+            self._version_filter(version) if version is not None else None
+        )
+        response = self._client.query_points(
+            collection_name=self._config.collection_name,
+            query=values,
+            query_filter=query_filter,
+            limit=limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+        return list(response.points)
 
     def iter_version_chunk_ids(self, version: str) -> Iterator[str]:
         """Yield ``chunk_id`` payloads for all points of *version*."""

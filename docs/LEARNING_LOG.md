@@ -694,3 +694,69 @@ Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
   at storage time (verified: `[3,4,0,0]` is stored as `[0.6,0.8,0,0]`).
   Harmless here because `bge-small` embeddings are already unit-normalized,
   but tests must use unit-norm fake vectors to observe pairing.
+
+---
+
+## Phase 6.1: Dense Retrieval Engine
+
+**Added:** `src/all_in_one/retrieval/retriever.py` — `Retriever`,
+`RetrievalResult`, `RetrievalError`, plus small read-side additions to
+`QdrantStore` (`collection_exists()`, `search()`).
+
+### Concepts introduced
+
+- **Dense retrieval** — a query is embedded into the same 384-dim vector
+  space as the indexed chunks and Qdrant returns the nearest neighbors by
+  cosine similarity.
+- **Cosine similarity** — dot product of L2-normalized vectors; scores in
+  `[-1, 1]`, higher = more similar. Both indexed docs and queries are
+  unit-normalized, so inner product == cosine.
+- **Query vs document embeddings** — asymmetric embedding: documents are
+  indexed as plain text, but BGE models expect queries prefixed with
+  `"Represent this sentence for searching relevant passages: "`. The prefix
+  is applied only to the query inside `Retriever.search()` and only when the
+  configured model name contains "bge".
+- **In-database version filtering** — `version` becomes a Qdrant
+  `query_filter` (`payload.version == v`), so other versions are never
+  retrieved, scored, or post-filtered. Invalid labels reuse the indexer's
+  strict `vMAJOR.MINOR` ASCII regex.
+- **Validation discipline** — query must be non-empty, `top_k` a positive
+  int (bool rejected), version strictly formatted, collection must exist,
+  and the returned query vector must match configured dimensions. Failures
+  raise `RetrievalError`/`ValueError` — never silent fallbacks or model swaps.
+
+### Design decisions
+
+- `QdrantStore.search()` added rather than a second client: encapsulates
+  vector validation, version filter construction, and `query_points`.
+- No new collection, no index mutation, embedder injected (same instance
+  pattern as the indexer; model loads lazily once).
+- CLI `python -m all_in_one.retrieval.retriever --query ... --version ... --top-k N`
+  for manual smoke tests against the real index.
+
+### Phase 6.1 review fixes
+
+- **Read-only compatibility validation** — `Retriever.search()` now calls
+  `QdrantStore.validate_collection_compatibility()` before embedding.  It
+  checks collection existence, manifest readability/validity, manifest↔config
+  agreement (model, dimensions, distance, collection name), and live
+  collection vector config — all without creating, writing, or mutating
+  anything.  Manifest compatibility matters because Qdrant itself records
+  only vector size/distance, not the embedding model: without the sidecar
+  manifest, a collection built with a different model is indistinguishable
+  and queries would silently return garbage.
+- **Strict payload validation** — `_result_from_payload()` now requires all
+  11 citation-relevant fields as strings and raises `RetrievalError` naming
+  the missing/invalid fields, instead of substituting `""`.  A chunk without
+  a `citation_url` is worse than no chunk: it would produce an answer with
+  broken provenance.
+- **Shared version validation** — the strict ASCII `v[0-9]+\.[0-9]+` label
+  check moved to `ingestion/version_map.validate_version_label()`, used by
+  both indexer and retriever.  One definition means the accepted format can
+  never drift between write and read paths, and retrieval no longer imports
+  a private name from the indexer.
+- **Resource management** — `SentenceTransformerEmbedder.close()` releases
+  the lazily loaded model; the retriever CLI closes embedder and store in
+  nested `finally` blocks so both are released on success and failure.
+- Tests: vacuous `or True` top_k assertion replaced with a real default-limit
+  test; sparse-payload test rewritten to expect `RetrievalError`.

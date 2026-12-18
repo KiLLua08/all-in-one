@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,13 +36,9 @@ from all_in_one.indexing.chunks import iter_chunk_records
 from all_in_one.indexing.config import IndexConfig
 from all_in_one.indexing.embedder import Embedder, SentenceTransformerEmbedder
 from all_in_one.indexing.store import QdrantStore
+from all_in_one.ingestion.version_map import validate_version_label
 
 _DEFAULT_INPUT_ROOT = Path("data") / "processed" / "kubernetes"
-
-# Kubernetes doc version labels look like "v1.29" — strictly ``v`` + major +
-# "." + minor.  The fullmatch rejects empty strings, path separators,
-# traversal segments, absolute paths, and non-version labels in one check.
-_VERSION_LABEL_RE = re.compile(r"v[0-9]+\.[0-9]+")
 
 log = logging.getLogger(__name__)
 
@@ -170,11 +165,7 @@ def index_version(
         ChunkValidationError: on malformed JSONL (propagated unchanged).
         FileNotFoundError: if the version's ``chunks.jsonl`` is missing.
     """
-    if not isinstance(version, str) or not _VERSION_LABEL_RE.fullmatch(version):
-        raise ValueError(
-            f"invalid version label {version!r}; expected format 'vMAJOR.MINOR' "
-            "(e.g. 'v1.29')"
-        )
+    validate_version_label(version)
 
     path = _chunks_path(Path(input_root), version)
     batch_size = config.batch_size

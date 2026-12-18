@@ -56,6 +56,32 @@ Adding a new version
 
 from __future__ import annotations
 
+import re
+
+# Kubernetes doc version labels look like "v1.29" — strictly ``v`` + major +
+# "." + minor, ASCII digits only (``\d`` would also match Unicode digits).
+# The fullmatch rejects empty strings, path separators, traversal segments,
+# absolute paths, and non-version labels in one check.  Shared by the
+# ingestion, indexing, and retrieval layers so the accepted format can
+# never drift between them.
+VERSION_LABEL_RE = re.compile(r"v[0-9]+\.[0-9]+")
+
+
+def validate_version_label(version: str) -> str:
+    """Return *version* if it is a valid ``vMAJOR.MINOR`` label.
+
+    Raises:
+        ValueError: if *version* is not a string matching
+            :data:`VERSION_LABEL_RE` exactly.
+    """
+    if not isinstance(version, str) or not VERSION_LABEL_RE.fullmatch(version):
+        raise ValueError(
+            f"invalid version label {version!r}; expected format 'vMAJOR.MINOR' "
+            "(e.g. 'v1.29')"
+        )
+    return version
+
+
 # Maps the caller-facing version label (e.g. "v1.29") to the
 # kubernetes/website branch that contains that version's documentation.
 VERSION_BRANCH_MAP: dict[str, str] = {

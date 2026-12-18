@@ -126,6 +126,11 @@ class SentenceTransformerEmbedder:
         """Resolved device, or ``None`` before the model is loaded."""
         return self._device
 
+    def close(self) -> None:
+        """Release the loaded model, if any.  Safe to call repeatedly."""
+        self._model = None
+        self._device = None
+
     def _load_model(self) -> Any:
         """Load the model once, resolving and remembering the device."""
         if self._model is not None:
