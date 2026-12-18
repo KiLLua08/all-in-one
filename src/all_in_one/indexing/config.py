@@ -41,6 +41,11 @@ class IndexConfig:
         """Validate configuration values, raising ``ValueError`` on bad input."""
         if not self.embedding_model.strip():
             raise ValueError("embedding_model must be a non-empty string")
+        for name in ("embedding_dimensions", "batch_size"):
+            value = getattr(self, name)
+            # bool is a subclass of int; reject it explicitly.
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an int, got {type(value).__name__}")
         if self.embedding_dimensions <= 0:
             raise ValueError(
                 f"embedding_dimensions must be positive, got {self.embedding_dimensions}"

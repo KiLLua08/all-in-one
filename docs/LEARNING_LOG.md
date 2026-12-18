@@ -589,3 +589,41 @@ and Qdrant indexing (Task 5, approved architecture).
   *consumer* contract — the producer (`chunker.py`) is unchanged.
 - Tests are fully offline: synthetic JSONL via `tmp_path`, no model or
   Qdrant needed in this phase.
+
+---
+
+## Phase 5.2: Embedding Engine
+
+**Added:** `src/all_in_one/indexing/embedder.py` — the embedding layer for
+Task 5, plus bool/type hardening in `IndexConfig`.
+
+### Concepts introduced
+
+- **`Embedder` protocol** — `dimensions` property + `embed(texts)` method, so
+  the future indexer is decoupled from any specific backend.
+- **Lazy model loading** — `SentenceTransformerEmbedder` does not touch
+  `sentence-transformers`/`torch` at import or construction time; weights load
+  on the first `embed()` call via an injectable `model_loader`, which keeps
+  the test suite fully offline.
+- **Device resolution** — `auto` probes `torch.cuda.is_available()` (also
+  injectable as `cuda_check`) and falls back to CPU; explicit `cuda` raises
+  `EmbeddingError` when unavailable rather than silently degrading.
+- **Batched, normalized output** — texts are sliced into
+  `config.batch_size` chunks; `encode()` runs with
+  `normalize_embeddings=True, convert_to_numpy=True`; results are validated
+  for shape `(n_texts, config.embedding_dimensions)` and finiteness before
+  being returned as plain Python floats.
+- **BGE asymmetry note** — document texts are embedded *without* the BGE query
+  instruction prefix; that prefix belongs to the future retrieval/query path.
+- **Config hardening** — `IndexConfig` now raises `TypeError` for non-int
+  (including `bool`) values of `embedding_dimensions`/`batch_size`, closing a
+  Phase 1 hole where `True`/`False` passed the `<= 0` check.
+
+### Design decisions
+
+- Model name and dimensions come only from `IndexConfig`; the embedder never
+  substitutes a different model, and a dimension mismatch is a hard error.
+- `sentence-transformers` is imported inside the default loader so importing
+  `all_in_one.indexing.embedder` stays cheap.
+- Optional real-model smoke test gated behind `RUN_MODEL_TESTS=1` (skipped by
+  default; uses the locally cached `BAAI/bge-small-en-v1.5` weights).

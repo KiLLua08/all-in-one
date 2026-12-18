@@ -46,6 +46,23 @@ class TestValidation:
         with pytest.raises(ValueError):
             IndexConfig(**kwargs)
 
+    @pytest.mark.parametrize(
+        "field,bad_value",
+        [
+            ("embedding_dimensions", True),
+            ("embedding_dimensions", False),
+            ("embedding_dimensions", 384.0),
+            ("embedding_dimensions", "384"),
+            ("batch_size", True),
+            ("batch_size", False),
+            ("batch_size", 64.0),
+        ],
+    )
+    def test_non_integer_values_rejected(self, field, bad_value):
+        """Booleans and other non-int types are rejected for int fields."""
+        with pytest.raises(TypeError):
+            IndexConfig(**{field: bad_value})
+
     @pytest.mark.parametrize("distance", ["Cosine", "Euclid", "Dot", "Manhattan"])
     def test_allowed_distances_accepted(self, distance):
         assert IndexConfig(distance=distance).distance == distance
