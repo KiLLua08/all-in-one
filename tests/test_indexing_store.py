@@ -370,8 +370,10 @@ class TestDeleteStale:
         """A mid-run failure keeps successful batches; nothing is deleted.
 
         This is the honest guarantee: earlier batches persist, the failed
-        batch is not reported as written, pre-existing points survive, and
-        no stale cleanup runs.  A retry reconciles the index.
+        batch is not reported as written, and pre-existing points survive.
+        Retrying upserts writes the complete new chunk set but leaves
+        old/stale points in place — reconciliation requires an explicit
+        ``delete_stale()`` call after all upserts succeed.
         """
         inner = QdrantClient(path=str(tmp_path / "qdrant"))
         flaky = _FlakyUpsertClient(inner, fail_on_upsert=3)
