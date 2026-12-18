@@ -658,7 +658,9 @@ Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
   `upsert_points`; the indexer invokes it only after all batches succeed.
   Failure guarantee: if a later upsert batch fails, earlier batches remain —
   the index may be partially updated, but no points are deleted
-  automatically, and re-running reconciles it. An empty keep set requires
+  automatically; re-upserting alone does not remove stale points — a
+  complete run followed by explicit `delete_stale` reconciles the index.
+  An empty keep set requires
   `allow_empty=True` to prevent wiping a whole version.
 - **Local-mode caveat** — embedded Qdrant accepts but ignores payload
   indexes; the `version` payload index is still created for future

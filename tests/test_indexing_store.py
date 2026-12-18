@@ -394,11 +394,20 @@ class TestDeleteStale:
         assert store.count_version("v1.29") == 2
         assert flaky.upsert_calls == 3  # two real upserts + one injected failure
 
-        # A retry with the full set reconciles: all three new chunks present.
+        # A retry upserts the full set — but upserts alone do not remove
+        # stale points, so chk-old is still present.
         store.upsert_points(new_points, batch_size=1)
         assert sorted(store.iter_version_chunk_ids("v1.29")) == [
             "chk-n1", "chk-n2", "chk-n3", "chk-old",
         ]
+
+        # Only after all upserts succeed does explicit stale cleanup remove
+        # the obsolete point — the complete recovery sequence.
+        store.delete_stale("v1.29", {"chk-n1", "chk-n2", "chk-n3"})
+        assert sorted(store.iter_version_chunk_ids("v1.29")) == [
+            "chk-n1", "chk-n2", "chk-n3",
+        ]
+        assert store.count_version("v1.29") == 3
         store.close()
 
 

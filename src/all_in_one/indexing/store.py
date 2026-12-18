@@ -296,7 +296,9 @@ class QdrantStore:
 
         Failure guarantee: if a later batch fails, earlier batches remain in
         the collection — the index may be partially updated.  Existing points
-        are never deleted automatically; re-running the index reconciles it.
+        are never deleted automatically, and re-running ``upsert_points``
+        alone does not remove stale points; a complete indexing run followed
+        by an explicit :meth:`delete_stale` call reconciles the index.
         """
         # bool is a subclass of int; reject it explicitly.
         if (
