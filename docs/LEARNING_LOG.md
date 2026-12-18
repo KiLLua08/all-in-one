@@ -806,5 +806,7 @@ Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
 
 - No stemming: "running"/"run" are different terms; no synonyms.
 - Hyphenated terms split (`kube-apiserver` → `kube`, `apiserver`).
-- Common terms have weak/negative idf — keyword noise is possible.
+- Common terms have weak or zero idf (negative idf is floored at
+  `epsilon * average_idf`, and idf can be exactly zero) — keyword noise
+  is possible.
 - Corpus held fully in memory (~10k chunks — fine on CPU).

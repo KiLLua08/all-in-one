@@ -175,6 +175,30 @@ class TestRanking:
 
 
 # ---------------------------------------------------------------------------
+# Zero-score genuine matches
+# ---------------------------------------------------------------------------
+
+
+class TestZeroScoreMatch:
+    def test_genuine_match_with_zero_bm25_score_returned(self, tmp_path):
+        """In a 2-doc corpus, a term in exactly one doc has idf == 0, so
+        BM25Okapi scores the match 0.0.  Token-overlap candidacy must
+        still return it — score sign is not a match signal."""
+        _write_version(
+            tmp_path,
+            "v1.29",
+            [
+                _chunk("chk-a", "v1.29", text="shared alpha"),
+                _chunk("chk-b", "v1.29", text="beta"),
+            ],
+        )
+        r = BM25Retriever(tmp_path)
+        results = r.search("shared", top_k=10)
+        assert [x.chunk_id for x in results] == ["chk-a"]
+        assert results[0].score == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
 # Version filtering
 # ---------------------------------------------------------------------------
 
