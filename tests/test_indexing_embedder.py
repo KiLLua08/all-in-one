@@ -215,6 +215,76 @@ class TestInputValidation:
             emb.embed([])
 
 
+class TestEncodeErrorHandling:
+    """Errors raised inside ``model.encode()`` are normalized per batch."""
+
+    def _emb_with_model(self, model: FakeModel, **config_kwargs) -> SentenceTransformerEmbedder:
+        return SentenceTransformerEmbedder(
+            IndexConfig(**config_kwargs),
+            model_loader=FakeLoader(model),
+            cuda_check=lambda: False,
+        )
+
+    def test_encode_exception_wrapped_with_batch_and_model(self):
+        model = FakeModel()
+
+        def boom(sentences, **kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+        model.encode = boom  # type: ignore[method-assign]
+        emb = self._emb_with_model(model)
+        with pytest.raises(
+            EmbeddingError,
+            match=r"batch 1/1.*BAAI/bge-small-en-v1\.5.*CUDA out of memory",
+        ):
+            emb.embed(["x"])
+
+    def test_existing_embedding_error_propagates_unchanged(self):
+        model = FakeModel()
+
+        def fail(sentences, **kwargs):
+            raise EmbeddingError("custom embedder failure")
+
+        model.encode = fail  # type: ignore[method-assign]
+        emb = self._emb_with_model(model)
+        with pytest.raises(EmbeddingError, match="^custom embedder failure$"):
+            emb.embed(["x"])
+
+    def test_incorrectly_shaped_batch_rejected(self):
+        model = FakeModel(dim=512)  # config expects 384
+        emb = self._emb_with_model(model)
+        with pytest.raises(EmbeddingError, match=r"batch 1/1.*shape"):
+            emb.embed(["x"])
+
+    def test_later_batch_failure_reports_correct_batch_number(self):
+        model = FakeModel()
+        calls = {"n": 0}
+        original_encode = model.encode
+
+        def fail_second(sentences, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("boom on second batch")
+            return original_encode(sentences, **kwargs)
+
+        model.encode = fail_second  # type: ignore[method-assign]
+        emb = self._emb_with_model(model, batch_size=2)
+        with pytest.raises(EmbeddingError, match=r"batch 2/2.*boom on second batch"):
+            emb.embed(["a", "b", "c", "d"])
+
+    def test_conversion_error_wrapped(self):
+        model = FakeModel()
+
+        def ragged(sentences, **kwargs):
+            # Ragged sequences cannot be converted to a single ndarray.
+            return [[0.1] * 384 for _ in sentences[:-1]] + [[0.1, 0.2]]
+
+        model.encode = ragged  # type: ignore[method-assign]
+        emb = self._emb_with_model(model)
+        with pytest.raises(EmbeddingError, match=r"batch 1/1"):
+            emb.embed(["x", "y"])
+
+
 class TestModelLoadingErrors:
     def test_loader_failure_wrapped(self):
         loader = FakeLoader(error=RuntimeError("weights corrupt"))

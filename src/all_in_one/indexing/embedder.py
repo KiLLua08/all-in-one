@@ -167,26 +167,46 @@ class SentenceTransformerEmbedder:
 
         model = self._load_model()
         batch_size = self._config.batch_size
+        dims = self._config.embedding_dimensions
+        n_batches = (len(texts) + batch_size - 1) // batch_size
         arrays = []
-        for start in range(0, len(texts), batch_size):
+        for batch_num, start in enumerate(
+            range(0, len(texts), batch_size), start=1
+        ):
             batch = texts[start : start + batch_size]
-            encoded = model.encode(
-                batch,
-                batch_size=batch_size,
-                normalize_embeddings=True,
-                convert_to_numpy=True,
-                device=self._device,
-                show_progress_bar=False,
-            )
-            arrays.append(np.asarray(encoded, dtype=np.float32))
+            try:
+                encoded = model.encode(
+                    batch,
+                    batch_size=batch_size,
+                    normalize_embeddings=True,
+                    convert_to_numpy=True,
+                    device=self._device,
+                    show_progress_bar=False,
+                )
+                array = np.asarray(encoded, dtype=np.float32)
+            except EmbeddingError:
+                raise
+            except Exception as exc:
+                raise EmbeddingError(
+                    f"embedding batch {batch_num}/{n_batches} failed for model "
+                    f"{self._config.embedding_model!r}: {exc}"
+                ) from exc
+            expected_batch = (len(batch), dims)
+            if array.shape != expected_batch:
+                raise EmbeddingError(
+                    f"embedding batch {batch_num}/{n_batches} returned shape "
+                    f"{array.shape}, expected {expected_batch} for model "
+                    f"{self._config.embedding_model!r}"
+                )
+            arrays.append(array)
 
-        vectors = np.concatenate(arrays, axis=0)
-        expected = (len(texts), self._config.embedding_dimensions)
-        if vectors.shape != expected:
+        try:
+            vectors = np.concatenate(arrays, axis=0)
+        except Exception as exc:
             raise EmbeddingError(
-                f"model returned embeddings of shape {vectors.shape}, "
-                f"expected {expected} for model {self._config.embedding_model!r}"
-            )
+                f"failed to combine embedding batches for model "
+                f"{self._config.embedding_model!r}: {exc}"
+            ) from exc
         if not np.isfinite(vectors).all():
             raise EmbeddingError("model returned non-finite embedding values (NaN/inf)")
         return vectors.tolist()

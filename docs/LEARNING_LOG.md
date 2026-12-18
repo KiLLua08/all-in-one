@@ -627,3 +627,10 @@ Task 5, plus bool/type hardening in `IndexConfig`.
   `all_in_one.indexing.embedder` stays cheap.
 - Optional real-model smoke test gated behind `RUN_MODEL_TESTS=1` (skipped by
   default; uses the locally cached `BAAI/bge-small-en-v1.5` weights).
+
+### Phase 5.2 follow-up: normalized embedding errors
+
+`SentenceTransformerEmbedder.embed()` now validates **each batch** before
+concatenation: `model.encode()` exceptions, array-conversion failures, and
+shape mismatches are wrapped in `EmbeddingError` naming the batch number
+(`batch N/M`) and model; an existing `EmbeddingError` propagates unchanged.
