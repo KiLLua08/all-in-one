@@ -71,6 +71,24 @@ def _points(store: QdrantStore, chunks: list[dict]) -> list:
     return [store.build_point(c, _vector(0.1 + i * 0.01)) for i, c in enumerate(chunks)]
 
 
+class _FlakyUpsertClient:
+    """Proxy around a real QdrantClient that fails on a chosen upsert call."""
+
+    def __init__(self, inner: QdrantClient, *, fail_on_upsert: int) -> None:
+        self._inner = inner
+        self._fail_on = fail_on_upsert
+        self.upsert_calls = 0
+
+    def upsert(self, **kwargs):
+        self.upsert_calls += 1
+        if self.upsert_calls == self._fail_on:
+            raise RuntimeError("injected upsert failure")
+        return self._inner.upsert(**kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 # ---------------------------------------------------------------------------
 # Collection lifecycle and manifest
 # ---------------------------------------------------------------------------
@@ -238,6 +256,22 @@ class TestPoints:
         with _store(tmp_path) as store, pytest.raises(StoreError, match="PointStruct"):
             store.upsert_points([{"id": "x"}])
 
+    @pytest.mark.parametrize("bad_size", [0, -1, -256, True, False, 2.5, "4", None])
+    def test_invalid_batch_size_rejected(self, tmp_path, bad_size):
+        with _store(tmp_path) as store:
+            point = store.build_point(_chunk("chk-1"), _vector())
+            with pytest.raises(ValueError, match="batch_size"):
+                store.upsert_points([point], batch_size=bad_size)
+            # Rejection happens before any write.
+            assert store.count() == 0
+
+    @pytest.mark.parametrize("good_size", [1, 2, 256])
+    def test_valid_batch_sizes_accepted(self, tmp_path, good_size):
+        with _store(tmp_path) as store:
+            points = _points(store, [_chunk("chk-1"), _chunk("chk-2")])
+            assert store.upsert_points(points, batch_size=good_size) == 2
+            assert store.count() == 2
+
 
 # ---------------------------------------------------------------------------
 # Version filtering and counts
@@ -317,7 +351,7 @@ class TestDeleteStale:
             assert store.count_version("v1.29") == n // 2
 
     def test_upsert_does_not_trigger_stale_cleanup(self, tmp_path):
-        """A failed/partial run leaves existing points untouched."""
+        """Upserts never delete points, even when a batch is rejected."""
         with _store(tmp_path) as store:
             store.upsert_points(_points(store, [_chunk("chk-old", "v1.29")]))
             # New chunk set arrives but run 'fails' — no delete_stale call.
@@ -331,6 +365,41 @@ class TestDeleteStale:
             with pytest.raises(StoreError):
                 store.upsert_points([bad])
             assert store.count_version("v1.29") == 2
+
+    def test_failure_after_successful_batch_keeps_partial_state(self, tmp_path):
+        """A mid-run failure keeps successful batches; nothing is deleted.
+
+        This is the honest guarantee: earlier batches persist, the failed
+        batch is not reported as written, pre-existing points survive, and
+        no stale cleanup runs.  A retry reconciles the index.
+        """
+        inner = QdrantClient(path=str(tmp_path / "qdrant"))
+        flaky = _FlakyUpsertClient(inner, fail_on_upsert=3)
+        store = QdrantStore(_config(tmp_path), client=flaky)
+        store.ensure_collection()
+
+        # Pre-existing point that is absent from the new chunk set.
+        store.upsert_points(_points(store, [_chunk("chk-old", "v1.29")]))
+
+        new_points = _points(
+            store,
+            [_chunk("chk-n1", "v1.29"), _chunk("chk-n2", "v1.29"), _chunk("chk-n3", "v1.29")],
+        )
+        # upsert call #2 writes chk-n1; call #3 fails on chk-n2; chk-n3 never runs.
+        with pytest.raises(RuntimeError, match="injected upsert failure"):
+            store.upsert_points(new_points, batch_size=1)
+
+        ids = sorted(store.iter_version_chunk_ids("v1.29"))
+        assert ids == ["chk-n1", "chk-old"]  # partial state, old point kept
+        assert store.count_version("v1.29") == 2
+        assert flaky.upsert_calls == 3  # two real upserts + one injected failure
+
+        # A retry with the full set reconciles: all three new chunks present.
+        store.upsert_points(new_points, batch_size=1)
+        assert sorted(store.iter_version_chunk_ids("v1.29")) == [
+            "chk-n1", "chk-n2", "chk-n3", "chk-old",
+        ]
+        store.close()
 
 
 # ---------------------------------------------------------------------------

@@ -655,8 +655,10 @@ Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
 - **Explicit stale cleanup** — `delete_stale(version, keep_ids)` scrolls only
   points with `payload.version == version` and deletes IDs whose `chunk_id`
   left the keep set, in paginated batches. It is never called by
-  `upsert_points`; the indexer invokes it only after all batches succeed, so
-  a failed run leaves the previous index intact. An empty keep set requires
+  `upsert_points`; the indexer invokes it only after all batches succeed.
+  Failure guarantee: if a later upsert batch fails, earlier batches remain —
+  the index may be partially updated, but no points are deleted
+  automatically, and re-running reconciles it. An empty keep set requires
   `allow_empty=True` to prevent wiping a whole version.
 - **Local-mode caveat** — embedded Qdrant accepts but ignores payload
   indexes; the `version` payload index is still created for future

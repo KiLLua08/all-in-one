@@ -293,7 +293,20 @@ class QdrantStore:
         Idempotent: points with the same deterministic ID replace existing
         ones.  This method never performs stale cleanup — that is the
         caller's explicit responsibility via :meth:`delete_stale`.
+
+        Failure guarantee: if a later batch fails, earlier batches remain in
+        the collection — the index may be partially updated.  Existing points
+        are never deleted automatically; re-running the index reconciles it.
         """
+        # bool is a subclass of int; reject it explicitly.
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or batch_size <= 0
+        ):
+            raise ValueError(
+                f"batch_size must be a positive int, got {batch_size!r}"
+            )
         points = list(points)
         for point in points:
             # Re-validate dense vectors so hand-built PointStructs can't slip
