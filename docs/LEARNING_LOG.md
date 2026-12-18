@@ -634,3 +634,30 @@ Task 5, plus bool/type hardening in `IndexConfig`.
 concatenation: `model.encode()` exceptions, array-conversion failures, and
 shape mismatches are wrapped in `EmbeddingError` naming the batch number
 (`batch N/M`) and model; an existing `EmbeddingError` propagates unchanged.
+
+---
+
+## Phase 5.3: Qdrant Vector Storage
+
+**Added:** `src/all_in_one/indexing/store.py` — persistent embedded local
+Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
+
+### Concepts introduced
+
+- **Deterministic point IDs** — `uuid5(NAMESPACE_URL, chunk_id)` makes upserts
+  idempotent by construction: re-indexing the same chunk replaces its point.
+- **Sidecar index manifest** — Qdrant records vector size/distance but not the
+  embedding model, so `index_manifest.json` (sibling of the Qdrant dir,
+  written atomically via temp-file + `os.replace`) stores model name,
+  dimensions, distance, and collection name. `ensure_collection()` validates
+  both the live collection params and the manifest; a collection without a
+  manifest is refused (`CollectionCompatibilityError`) rather than adopted.
+- **Explicit stale cleanup** — `delete_stale(version, keep_ids)` scrolls only
+  points with `payload.version == version` and deletes IDs whose `chunk_id`
+  left the keep set, in paginated batches. It is never called by
+  `upsert_points`; the indexer invokes it only after all batches succeed, so
+  a failed run leaves the previous index intact. An empty keep set requires
+  `allow_empty=True` to prevent wiping a whole version.
+- **Local-mode caveat** — embedded Qdrant accepts but ignores payload
+  indexes; the `version` payload index is still created for future
+  server-mode use, and version filtering works correctly without it.
