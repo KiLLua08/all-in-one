@@ -352,7 +352,7 @@ def _decompose_path(doc_path: str) -> tuple[str, str | None]:
     *doc_rel_path* and *version* is ``None``.  Callers that supply an explicit
     version via :func:`parse_markdown_file` are unaffected.
     """
-    normalised = Path(doc_path).as_posix()
+    normalised = doc_path.replace("\\", "/")
 
     if _CONTENT_EN_DOCS_PREFIX in normalised:
         rel = normalised.split(_CONTENT_EN_DOCS_PREFIX, 1)[1]
