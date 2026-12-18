@@ -425,3 +425,106 @@ python -m pip check
 - `pytest`: 165 passed (55 downloader + 109 parser + 1 smoke)
 - `ruff check`: All checks passed
 - `pip check`: No broken requirements found
+
+---
+
+## Phase 3.1: Parser Shortcode Preservation
+
+**Built:** Selective Hugo shortcode handling in
+`src/all_in_one/ingestion/parser.py` plus 23 regression tests in
+`tests/test_parser.py`.
+
+Previously `clean_body()` stripped **every** Hugo shortcode, silently
+discarding real content: glossary term text, section headings, and code
+sample references.
+
+### What changed
+
+- **Delimiter-aware shortcode regex.** `{{< ... >}}` and `{{% ... %}}` are now
+  matched as pairs, and Hugo comment shortcodes (`{{%/* ... */%}}`) are
+  recognised and removed whole.
+- **`glossary_tooltip`** now emits its `text` attribute (falling back to
+  `term_id`), preserving the visible glossary term inline.
+- **`heading`** shortcode identifiers (`objectives`, `prerequisites`,
+  `whatsnext`, `cleanup`, `seealso`, `synopsis`, `options`, `envvars`) map to
+  readable headings via `_HEADING_ID_MAP`; unknown ids fall back to title case.
+- **`code`, `code_sample`, and `codenew`** shortcodes always preserve the
+  `file` reference. `_resolve_code_file` attempts local resolution relative to
+  the document, `examples/` beside it, `content/en/examples/`, and the
+  downloaded dataset's `examples/` directory; resolved files are inlined as
+  fenced code blocks with language from the `language` attribute or file
+  extension. Unresolved references become an explicit placeholder containing
+  the original filename.
+- `clean_body(text, doc_path=None)` and `strip_hugo_shortcodes(text,
+  doc_path=None)` gained optional parameters; existing call signatures remain
+  valid.
+
+### Validation
+
+- `pytest`: 193 passed
+- `ruff check`: All checks passed
+- `pip check`: No broken requirements found
+
+---
+
+## Phase 4: Versioned Document Chunking and Processing
+
+**Built:**
+- `src/all_in_one/ingestion/chunker.py` — deterministic, pure chunking logic
+- `src/all_in_one/ingestion/processor.py` — versioned filesystem walk,
+  exclusions, version validation, JSONL + manifest output, CLI
+- `tests/test_chunker.py` (22 tests) and `tests/test_processor.py` (31 tests)
+
+### Chunking design
+
+- `chunk_document(doc, chunk_size=2500, overlap=300)` is a pure function of a
+  `ParsedDocument` — no I/O — so it is fully unit-testable.
+- The body is decomposed into blocks at blank-line boundaries; fenced code
+  blocks are always atomic. H2–H4 headings delimit sections; a heading stack
+  produces `heading_path` and a Hugo-style `anchor` (explicit `{#anchor}`
+  suffixes are honoured, generated slugs are deduplicated).
+- Oversized sections are packed greedily at block boundaries; the next chunk
+  is seeded with trailing blocks totalling ≤ `overlap` chars. Non-code blocks
+  larger than `chunk_size` (e.g. long tables) are split at line boundaries;
+  a single atomic block larger than the target becomes its own chunk.
+- Adjacent chunks are merged when their combined length fits `chunk_size` and
+  at least one is small (< `chunk_size // 4`), collapsing tiny sections while
+  keeping the earlier chunk's heading metadata.
+- IDs: `doc_id`/`chunk_id` are SHA-256 derived and deterministic;
+  `content_hash` covers only chunk text so identical content hashes identically
+  across Kubernetes versions.
+
+### Processor design
+
+- Explicit, documented exclusions: root `test.md`, top-level `contribute/`,
+  `doc-contributor-tools/`, `home/`. All of `reference/` is kept.
+- Version isolation: the path-encoded version must equal the requested
+  version; the parsed document's version is verified again. Mismatches raise
+  rather than defaulting.
+- Outputs per version: `chunks.jsonl` (sorted keys, `ensure_ascii=False`,
+  `\n` newlines — byte-deterministic) and `manifest.json` with document/chunk
+  counts, chunking settings, and the DVC `.dir` md5 when
+  `data/raw/kubernetes.dvc` is present.
+- CLI: `python -m all_in_one.ingestion.processor --versions v1.29 v1.30`.
+
+### Housekeeping
+
+- `data/processed/` added to `.gitignore`; processed output is regenerable and
+  intentionally not DVC-tracked yet.
+
+### Validation
+
+```powershell
+python -m pytest -v
+python -m ruff check .
+python -m pip check
+python -m all_in_one.ingestion.processor --versions v1.29 v1.30
+```
+
+**Results:**
+- `pytest`: 246 passed (22 chunker + 31 processor + existing suite)
+- `ruff check`: All checks passed
+- `pip check`: No broken requirements found
+- Processor run: v1.29 → 859 docs / 4495 chunks; v1.30 → 1299 docs / 5531 chunks
+- Repeatability: two consecutive runs produced byte-identical `chunks.jsonl`
+  and `manifest.json` (SHA-256 verified)

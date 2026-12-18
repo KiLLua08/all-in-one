@@ -78,6 +78,38 @@ doc = parse_downloaded_file("data/raw/kubernetes/v1.29/concepts/workloads/pods.m
 print(doc.version)      # v1.29
 ```
 
+## Processing and Chunking
+
+Downloaded Markdown is chunked into versioned JSONL for retrieval. The processor
+walks `data/raw/kubernetes/{version}/`, applies narrow exclusion rules, validates
+that each file's path-encoded version matches the requested version, and writes:
+
+```
+data/processed/kubernetes/{version}/chunks.jsonl   # one chunk per line
+ data/processed/kubernetes/{version}/manifest.json  # counts + settings + DVC hash
+```
+
+```powershell
+python -m all_in_one.ingestion.processor --versions v1.29 v1.30
+
+# Custom chunking parameters and locations
+python -m all_in_one.ingestion.processor --versions v1.29 `
+    --input-root data\raw\kubernetes `
+    --output-root data\processed\kubernetes `
+    --chunk-size 2500 --overlap 300
+```
+
+Chunking splits on H2–H4 heading hierarchy first, keeps code fences atomic, and
+breaks oversized sections at paragraph boundaries. Each chunk carries
+deterministic `chunk_id`/`doc_id`, `content_hash`, `citation_url` (with heading
+anchor), `heading_path`, `section_path`, and provenance fields. Output is
+byte-deterministic across runs.
+
+Exclusions are explicit: root `test.md`, and top-level `contribute/`,
+`doc-contributor-tools/`, and `home/`. The entire `reference/` tree (including
+generated feature-gate and kubectl docs) is kept. Processed output lives under
+`data/processed/` which is git-ignored and not yet DVC-tracked.
+
 ## Running Tests
 
 ```powershell

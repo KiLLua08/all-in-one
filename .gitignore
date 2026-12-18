@@ -6,6 +6,8 @@
 data/raw/kubernetes/
 data/raw/release-1.27/
 data/raw/release-1.35/
+# Processed chunk output – regenerable, not committed to Git.
+data/processed/
 __pycache__/
 .env
 mlruns/
