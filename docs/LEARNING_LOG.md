@@ -760,3 +760,51 @@ Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
   nested `finally` blocks so both are released on success and failure.
 - Tests: vacuous `or True` top_k assertion replaced with a real default-limit
   test; sparse-payload test rewritten to expect `RetrievalError`.
+
+---
+
+## Phase 6.2: BM25 Keyword Retrieval
+
+**Added:** `src/all_in_one/retrieval/bm25_retriever.py` — `BM25Retriever`,
+`BM25RetrievalResult`, `BM25RetrievalError`, plus CLI
+`python -m all_in_one.retrieval.bm25_retriever`.
+
+### Concepts introduced
+
+- **BM25 (Okapi)** — a lexical ranking function scoring documents by
+  weighted term frequency and inverse document frequency.  It measures
+  *word overlap*, not meaning: "NodePort" matches "nodeport" literally,
+  while a synonym like "expose" only helps if the doc uses it.
+- **Tokenization** — lowercase + `[a-z0-9]+` runs; punctuation splits,
+  no stemming or stopword removal.  Deliberately simple so ranking is
+  explainable.
+- **Dense vs lexical retrieval** — dense retrieval (Phase 6.1) embeds the
+  query and finds semantically similar vectors; BM25 finds documents
+  containing the query's terms.  They fail differently: dense can miss
+  exact identifiers, BM25 can miss paraphrases.  They are kept independent
+  — hybrid fusion is a later task.
+- **Version filtering** — the corpus is loaded per version directory;
+  each document's version is recorded at index build time and a boolean
+  mask restricts candidates, so other versions are never returned.
+- **Candidate vs score** — `BM25Okapi` floors *negative* idf at
+  `epsilon * average_idf` (verified in rank-bm25 0.2.2 source), but idf
+  can still be exactly zero, so a genuine match may score 0.0.  A chunk
+  is therefore a candidate iff it shares ≥1 query token; candidates rank
+  by score.  An all-empty-token corpus is rejected at build time because
+  `avgdl` would be 0 and the idf average would divide by zero.
+- **Corpus reuse** — `BM25Okapi` is built once per `BM25Retriever` and
+  reused across queries; records are re-validated by
+  `indexing.chunks.iter_chunk_records` (no schema duplication).
+
+### CLI
+
+    python -m all_in_one.retrieval.bm25_retriever \
+        --query "How do I configure a NodePort service?" \
+        --version v1.29 --top-k 5
+
+### Limitations
+
+- No stemming: "running"/"run" are different terms; no synonyms.
+- Hyphenated terms split (`kube-apiserver` → `kube`, `apiserver`).
+- Common terms have weak/negative idf — keyword noise is possible.
+- Corpus held fully in memory (~10k chunks — fine on CPU).
