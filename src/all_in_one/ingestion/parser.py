@@ -3,8 +3,11 @@
 Design decisions
 ----------------
 - Uses ``python-frontmatter`` so YAML front matter is separated from the body.
-- Hugo shortcodes (``{{< ... >}}`` and ``{{% ... %}}``) are stripped because
-  they are Hugo site-generator constructs with no value for an LLM consumer.
+- Hugo shortcodes are handled selectively: ``glossary_tooltip`` text,
+  ``heading`` identifiers, and ``code``/``code_sample``/``codenew`` file
+  references are preserved (code examples are inlined when the referenced
+  file is available locally); all other shortcodes are stripped because they
+  are Hugo site-generator constructs with no value for an LLM consumer.
 - HTML comments (``<!-- ... -->``) are dropped; they are editorial notes, not
   content.
 - Internal Markdown links are rewritten to absolute kubernetes.io URLs so
@@ -51,8 +54,15 @@ from pathlib import Path
 
 import frontmatter
 
-# Hugo shortcodes: {{< ... >}} and {{% ... %}}
-_SHORTCODE_RE = re.compile(r"\{\{[<%].*?[>%]\}\}", re.DOTALL)
+# Hugo shortcodes: {{< ... >}} and {{% ... %}} (matching delimiter pairs)
+_SHORTCODE_RE = re.compile(
+    r"\{\{<(?P<angle>.*?)>\}\}|\{\{%(?P<percent>.*?)%\}\}",
+    re.DOTALL,
+)
+# Attribute pattern inside a shortcode: key="value" or key='value'
+_SHORTCODE_ATTR_RE = re.compile(r"(\w[\w-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)')")
+_SHORTCODE_DQ_RE = re.compile(r'"([^"]*)"')
+_SHORTCODE_SQ_RE = re.compile(r"'([^']*)'")
 # HTML comments
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 # Internal Markdown links whose path starts with /docs/
@@ -63,19 +73,192 @@ _CONTENT_EN_DOCS_PREFIX = "content/en/docs/"
 _DATA_RAW_K8S_PREFIX = "data/raw/kubernetes/"
 _K8S_BASE = "https://kubernetes.io"
 
+# Hugo ``heading`` shortcode identifiers → readable heading text.
+_HEADING_ID_MAP = {
+    "whatsnext": "What's next",
+    "objectives": "Objectives",
+    "prerequisites": "Prerequisites",
+    "cleanup": "Cleanup",
+    "seealso": "See also",
+    "synopsis": "Synopsis",
+    "options": "Options",
+    "envvars": "Environment variables",
+}
+
+# Shortcodes that embed a reference to a sample file.
+_CODE_SHORT_NAMES = {"code", "code_sample", "codenew"}
+
+# Fallback language hint by file extension for embedded code samples.
+_EXT_LANG = {
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".json": "json",
+    ".py": "python",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".go": "go",
+    ".ts": "typescript",
+    ".js": "javascript",
+    ".xml": "xml",
+    ".toml": "toml",
+    ".ini": "ini",
+    ".html": "html",
+    ".css": "css",
+}
+
 
 # ---------------------------------------------------------------------------
 # Body-cleaning helpers
 # ---------------------------------------------------------------------------
 
 
-def strip_hugo_shortcodes(text: str) -> str:
-    """Remove Hugo shortcodes from *text*.
+def _parse_shortcode(inner: str) -> tuple[str, dict[str, str], list[str]]:
+    """Parse the inner text of a Hugo shortcode.
+
+    Returns ``(name, attrs, positional_args)``.  Closing tags are returned with
+    a leading ``/`` in *name* (e.g. ``"/note"``).  Hugo comment bodies
+    (``/* ... */``) and unparseable input return an empty name.
+    """
+    inner = inner.strip()
+    if not inner or inner.startswith("/*"):
+        return "", {}, []
+
+    closing = inner.startswith("/")
+    if closing:
+        inner = inner[1:].lstrip()
+
+    name_match = re.match(r"[A-Za-z_][\w-]*", inner)
+    if name_match is None:
+        return "", {}, []
+
+    name = name_match.group(0)
+    if closing:
+        name = f"/{name}"
+
+    rest = inner[name_match.end() :]
+    attrs: dict[str, str] = {}
+
+    def _attr_sub(match: re.Match[str]) -> str:
+        value = match.group(2) if match.group(2) is not None else match.group(3)
+        attrs[match.group(1)] = value
+        return " "
+
+    rest_without_attrs = _SHORTCODE_ATTR_RE.sub(_attr_sub, rest)
+    args = _SHORTCODE_DQ_RE.findall(rest_without_attrs)
+    args += _SHORTCODE_SQ_RE.findall(rest_without_attrs)
+    return name, attrs, args
+
+
+def _fallback_heading_title(heading_id: str) -> str:
+    """Convert an unknown ``heading`` shortcode id to readable text."""
+    return re.sub(r"[-_]+", " ", heading_id).strip().title()
+
+
+def _code_language(file_attr: str, attrs: dict[str, str]) -> str:
+    """Return the fenced-code language for a code shortcode."""
+    lang = attrs.get("language") or attrs.get("lang") or ""
+    if lang:
+        return lang
+    return _EXT_LANG.get(Path(file_attr).suffix.lower(), "")
+
+
+def _resolve_code_file(doc_path: str | None, file_attr: str) -> Path | None:
+    """Locate the sample file referenced by a code shortcode.
+
+    Candidate locations, in order:
+
+    1. Relative to the Markdown file's directory.
+    2. ``examples/`` beside the Markdown file.
+    3. ``content/en/examples/<file>`` for source-tree paths.
+    4. ``<version_root>/examples/<file>`` and ``<dataset>/examples/<file>``
+       for downloaded-dataset paths.
+    """
+    rel = file_attr.strip().lstrip("/").replace("\\", "/")
+    if not rel or doc_path is None:
+        return None
+
+    doc_file = Path(doc_path)
+    candidates: list[Path] = []
+    doc_dir = doc_file.parent
+    candidates.append(doc_dir / rel)
+    candidates.append(doc_dir / "examples" / rel)
+
+    posix = doc_file.as_posix()
+    src_marker = "content/en/docs/"
+    if src_marker in posix:
+        prefix = posix.split(src_marker, 1)[0]
+        candidates.append(Path(prefix + "content/en/examples") / rel)
+
+    dl_marker = "data/raw/kubernetes/"
+    if dl_marker in posix:
+        prefix, after = posix.split(dl_marker, 1)
+        version_seg = after.split("/", 1)[0]
+        base = Path(prefix + "data/raw/kubernetes")
+        candidates.append(base / version_seg / "examples" / rel)
+        candidates.append(base / "examples" / rel)
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _render_code_shortcode(
+    file_attr: str, attrs: dict[str, str], doc_path: str | None
+) -> str:
+    """Render a code shortcode as Markdown, preserving the file reference."""
+    rel = file_attr.strip()
+    if not rel:
+        return "**Code sample:** (no file specified)"
+
+    resolved = _resolve_code_file(doc_path, rel)
+    if resolved is not None:
+        try:
+            content = resolved.read_text(encoding="utf-8").strip("\n")
+        except (OSError, UnicodeDecodeError):
+            content = ""
+        if content:
+            lang = _code_language(rel, attrs)
+            fence = f"```{lang}\n{content}\n```" if lang else f"```\n{content}\n```"
+            return f"**Code sample:** `{rel}`\n\n{fence}"
+    return f"**Code sample:** `{rel}` (source file not available locally)"
+
+
+def _replace_shortcode(match: re.Match[str], doc_path: str | None) -> str:
+    """Return the Markdown replacement for a single Hugo shortcode match."""
+    inner = match.group("angle")
+    if inner is None:
+        inner = match.group("percent")
+    name, attrs, args = _parse_shortcode(inner or "")
+    if not name or name.startswith("/"):
+        return ""
+    if name == "glossary_tooltip":
+        return attrs.get("text") or attrs.get("term_id") or ""
+    if name == "heading":
+        if not args:
+            return ""
+        heading_id = args[0]
+        return _HEADING_ID_MAP.get(heading_id) or _fallback_heading_title(heading_id)
+    if name in _CODE_SHORT_NAMES:
+        return _render_code_shortcode(attrs.get("file", ""), attrs, doc_path)
+    return ""
+
+
+def strip_hugo_shortcodes(text: str, doc_path: str | None = None) -> str:
+    """Replace Hugo shortcodes with Markdown-preserving equivalents.
+
+    ``glossary_tooltip`` keeps its visible text, ``heading`` identifiers become
+    readable headings, and code shortcodes keep their file reference (inlining
+    the example when *doc_path* allows local resolution).  All other
+    shortcodes — including closing tags and Hugo comments — are removed.
 
     Handles both ``{{< ... >}}`` and ``{{% ... %}}`` forms, including
     multi-line shortcodes.
     """
-    return _SHORTCODE_RE.sub("", text)
+    return _SHORTCODE_RE.sub(lambda m: _replace_shortcode(m, doc_path), text)
 
 
 def strip_html_comments(text: str) -> str:
@@ -117,18 +300,23 @@ def rewrite_internal_links(text: str) -> str:
     return _MD_LINK_RE.sub(_replace, text)
 
 
-def clean_body(text: str) -> str:
+def clean_body(text: str, doc_path: str | None = None) -> str:
     """Apply all body-cleaning transformations in order.
 
     Steps:
 
-    1. Strip Hugo shortcodes.
+    1. Replace Hugo shortcodes (see :func:`strip_hugo_shortcodes`).
     2. Strip HTML comments.
     3. Rewrite internal ``/docs/`` links to absolute URLs.
     4. Collapse three-or-more consecutive blank lines to two.
     5. Strip leading and trailing whitespace.
+
+    Args:
+        text: Raw Markdown body.
+        doc_path: Optional path of the source file, used to resolve code
+            shortcode file references relative to the document.
     """
-    text = strip_hugo_shortcodes(text)
+    text = strip_hugo_shortcodes(text, doc_path=doc_path)
     text = strip_html_comments(text)
     text = rewrite_internal_links(text)
     text = re.sub(r"\n{3,}", "\n\n", text)
@@ -315,7 +503,7 @@ def parse_markdown_file(path: str, version: str) -> ParsedDocument:
     metadata: dict = dict(post.metadata)
     title: str = metadata.get("title", "") or ""
 
-    body = clean_body(post.content)
+    body = clean_body(post.content, doc_path=path)
     url = _build_url(path)
     source_rel, _path_version = _decompose_path(path)
 

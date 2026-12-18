@@ -813,3 +813,181 @@ class TestParseDownloadedFile:
         )
         doc = parse_downloaded_file(str(p))
         assert doc.source_rel_path == "tasks/run-app/deploy.md"
+
+
+# ---------------------------------------------------------------------------
+# Hugo shortcode preservation: glossary_tooltip, heading, code shortcodes
+# ---------------------------------------------------------------------------
+
+
+class TestGlossaryTooltip:
+    def test_text_attr_preserved(self):
+        result = strip_hugo_shortcodes(
+            'A {{< glossary_tooltip text="Pods" term_id="pod" >}} here'
+        )
+        assert result == "A Pods here"
+
+    def test_term_id_fallback_when_no_text(self):
+        result = strip_hugo_shortcodes('{{< glossary_tooltip term_id="StatefulSet" >}}')
+        assert result == "StatefulSet"
+
+    def test_percent_delimiter(self):
+        result = strip_hugo_shortcodes(
+            '{{% glossary_tooltip text="Service" term_id="service" %}}'
+        )
+        assert result == "Service"
+
+    def test_multiple_inline(self):
+        text = (
+            '{{< glossary_tooltip text="Nodes" term_id="node" >}}, '
+            '{{< glossary_tooltip text="Pods" term_id="pod" >}}'
+        )
+        assert strip_hugo_shortcodes(text) == "Nodes, Pods"
+
+    def test_empty_when_no_text_or_term_id(self):
+        assert strip_hugo_shortcodes("{{< glossary_tooltip >}}") == ""
+
+    def test_reversed_attr_order(self):
+        result = strip_hugo_shortcodes(
+            '{{< glossary_tooltip term_id="pod" text="Pods" >}}'
+        )
+        assert result == "Pods"
+
+
+class TestHeadingShortcode:
+    @pytest.mark.parametrize(
+        "heading_id,expected",
+        [
+            ("whatsnext", "What's next"),
+            ("objectives", "Objectives"),
+            ("prerequisites", "Prerequisites"),
+            ("cleanup", "Cleanup"),
+            ("seealso", "See also"),
+            ("synopsis", "Synopsis"),
+            ("options", "Options"),
+            ("envvars", "Environment variables"),
+        ],
+    )
+    def test_known_heading_ids(self, heading_id: str, expected: str):
+        text = '## {{% heading "' + heading_id + '" %}}'
+        assert strip_hugo_shortcodes(text) == f"## {expected}"
+
+    def test_heading_level_preserved(self):
+        result = strip_hugo_shortcodes('### {{% heading "prerequisites" %}}')
+        assert result == "### Prerequisites"
+
+    def test_unknown_id_falls_back_to_title_case(self):
+        result = strip_hugo_shortcodes('{{% heading "custom-section" %}}')
+        assert result == "Custom Section"
+
+    def test_angle_delimiter_heading(self):
+        assert strip_hugo_shortcodes('{{< heading "cleanup" >}}') == "Cleanup"
+
+    def test_heading_without_id_removed(self):
+        assert strip_hugo_shortcodes("{{% heading %}}") == ""
+
+
+class TestCodeShortcodes:
+    def test_code_sample_unresolved_keeps_filename(self):
+        result = strip_hugo_shortcodes(
+            '{{% code_sample file="application/guestbook/x.yaml" %}}'
+        )
+        assert "application/guestbook/x.yaml" in result
+        assert "Code sample" in result
+
+    def test_code_shortcode_unresolved_keeps_filename(self):
+        result = strip_hugo_shortcodes(
+            '{{< code language="yaml" file="secret/x.yaml" >}}'
+        )
+        assert "secret/x.yaml" in result
+
+    def test_codenew_unresolved_keeps_filename(self):
+        result = strip_hugo_shortcodes('{{% codenew file="a/b.yaml" %}}')
+        assert "a/b.yaml" in result
+
+    def test_unresolved_placeholder_is_explicit(self):
+        result = strip_hugo_shortcodes('{{% code_sample file="foo/bar.yaml" %}}')
+        assert "not available" in result
+
+    def test_resolved_via_content_en_examples(self, tmp_path: Path):
+        example = (
+            tmp_path / "content" / "en" / "examples" / "configmap" / "cm.yaml"
+        )
+        example.parent.mkdir(parents=True)
+        example.write_text("apiVersion: v1\nkind: ConfigMap\n", encoding="utf-8")
+        doc = tmp_path / "content" / "en" / "docs" / "tasks" / "x.md"
+        result = strip_hugo_shortcodes(
+            '{{% code_sample language="yaml" file="configmap/cm.yaml" %}}',
+            doc_path=str(doc),
+        )
+        assert "apiVersion: v1" in result
+        assert "kind: ConfigMap" in result
+        assert "```yaml" in result
+        assert "configmap/cm.yaml" in result
+
+    def test_resolved_via_downloaded_examples_dir(self, tmp_path: Path):
+        example = (
+            tmp_path
+            / "data"
+            / "raw"
+            / "kubernetes"
+            / "v1.29"
+            / "examples"
+            / "web"
+            / "web.yaml"
+        )
+        example.parent.mkdir(parents=True)
+        example.write_text("kind: Pod\n", encoding="utf-8")
+        doc = (
+            tmp_path
+            / "data"
+            / "raw"
+            / "kubernetes"
+            / "v1.29"
+            / "tutorials"
+            / "x.md"
+        )
+        result = strip_hugo_shortcodes(
+            '{{% code_sample file="web/web.yaml" %}}',
+            doc_path=str(doc),
+        )
+        assert "kind: Pod" in result
+        assert "web/web.yaml" in result
+
+    def test_resolved_relative_to_doc(self, tmp_path: Path):
+        sample = tmp_path / "docs" / "sample.yaml"
+        sample.parent.mkdir(parents=True)
+        sample.write_text("key: value\n", encoding="utf-8")
+        doc = tmp_path / "docs" / "page.md"
+        result = strip_hugo_shortcodes(
+            '{{% code_sample file="sample.yaml" %}}',
+            doc_path=str(doc),
+        )
+        assert "key: value" in result
+
+    def test_language_inferred_from_extension(self, tmp_path: Path):
+        sample = tmp_path / "docs" / "worker.py"
+        sample.parent.mkdir(parents=True)
+        sample.write_text("print('hi')\n", encoding="utf-8")
+        doc = tmp_path / "docs" / "page.md"
+        result = strip_hugo_shortcodes(
+            '{{% code file="worker.py" %}}',
+            doc_path=str(doc),
+        )
+        assert "```python" in result
+
+    def test_parse_markdown_file_preserves_code_reference(self, tmp_path: Path):
+        p = tmp_path / "data" / "raw" / "kubernetes" / "v1.29" / "tasks" / "x.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(
+            "---\ntitle: X\n---\n{{% code_sample file=\"a/b.yaml\" %}}",
+            encoding="utf-8",
+        )
+        doc = parse_markdown_file(str(p), "v1.29")
+        assert "a/b.yaml" in doc.body
+        assert "{{%" not in doc.body
+
+    def test_hugo_comment_shortcode_still_removed(self):
+        result = strip_hugo_shortcodes("{{%/* code_sample file=\"x.yaml\" */%}}")
+        assert result == ""
+
