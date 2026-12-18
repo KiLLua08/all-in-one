@@ -556,3 +556,36 @@ different headings always remain separate so each keeps an accurate
 
 Processed datasets were not regenerated; the fix only changes merge decisions
 for future runs.
+
+---
+
+## Phase 5.1: Indexing Configuration and Chunk Validation
+
+**Added:** `src/all_in_one/indexing/config.py` and
+`src/all_in_one/indexing/chunks.py` — the foundation for embedding generation
+and Qdrant indexing (Task 5, approved architecture).
+
+### Concepts introduced
+
+- **`IndexConfig`** — frozen dataclass holding the agreed indexing settings:
+  `BAAI/bge-small-en-v1.5` (384-dim), cosine distance, `k8s_docs` collection,
+  embedded local Qdrant at `data/index/qdrant`, batch size 64, device
+  `auto|cpu|cuda`. `__post_init__` validates values; `from_env()` reads
+  `INDEX_*` environment overrides. The model name + dimensions are part of the
+  config so an incompatible model can never silently reuse an existing index.
+- **Fail-fast JSONL validation** — `iter_chunk_records()` lazily yields
+  validated chunk dicts; `load_chunks()` collects them. Every record must match
+  the 15-field `Chunk` schema (13 `str` fields + `chunk_index`/`char_count`
+  ints; `bool` rejected as int). Errors are `ChunkValidationError` (a
+  `ValueError`) carrying `path:line` — malformed JSON, missing fields, wrong
+  types, and duplicate `chunk_id`s are never silently skipped. Missing files
+  raise `FileNotFoundError`; empty files yield an empty list.
+
+### Design decisions
+
+- Plain dataclass + env parsing instead of pydantic-settings: no new
+  dependencies, and the config surface is small enough to validate by hand.
+- Validation lives in `indexing/` (not `ingestion/`) because it guards the
+  *consumer* contract — the producer (`chunker.py`) is unchanged.
+- Tests are fully offline: synthetic JSONL via `tmp_path`, no model or
+  Qdrant needed in this phase.
