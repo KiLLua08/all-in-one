@@ -528,3 +528,31 @@ python -m all_in_one.ingestion.processor --versions v1.29 v1.30
 - Processor run: v1.29 → 859 docs / 4495 chunks; v1.30 → 1299 docs / 5531 chunks
 - Repeatability: two consecutive runs produced byte-identical `chunks.jsonl`
   and `manifest.json` (SHA-256 verified)
+
+---
+
+## Phase 4.1: Citation-Safe Chunk Merging
+
+**Fixed:** `_merge_tiny()` in `src/all_in_one/ingestion/chunker.py` could merge
+adjacent chunks from *different* heading sections while keeping only the
+earlier chunk's `heading_path` and `anchor`.
+
+### Why this matters
+
+`citation_url`, `heading_path`, and `anchor` are the provenance fields a
+retrieval layer uses to cite sources. When a chunk containing content from a
+later heading (e.g. `## Beta`) was merged into an earlier chunk (e.g. under
+`## Alpha`), every citation for that content would point at the wrong section —
+silently corrupting answers. Chunk text and citation metadata must always
+describe the same content.
+
+### Fix
+
+`_merge_tiny()` now requires `heading_path` **and** `anchor` to be identical
+before merging, in addition to the existing size checks. Tiny pieces from the
+same section (or heading-less preamble chunks) still merge; chunks from
+different headings always remain separate so each keeps an accurate
+`citation_url`.
+
+Processed datasets were not regenerated; the fix only changes merge decisions
+for future runs.

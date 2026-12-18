@@ -14,10 +14,10 @@ Design decisions
 - Oversized non-code blocks (e.g. long tables) are further split at line
   boundaries; a single atomic block larger than ``chunk_size`` becomes its own
   chunk even though it exceeds the target.
-- After per-section chunking, adjacent chunks are merged when their combined
-  length fits ``chunk_size`` and at least one is small, which collapses tiny
-  sections without losing heading metadata (the earlier chunk's heading path
-  and anchor are kept).
+- After per-section chunking, adjacent chunks are merged only when their
+  combined length fits ``chunk_size``, at least one is small, **and** their
+  heading metadata (``heading_path`` + ``anchor``) is identical — so citation
+  metadata is never attributed to the wrong heading.
 - ``chunk_id``/``doc_id``/``content_hash`` are SHA-256 based and deterministic.
   ``content_hash`` covers only the chunk text, so identical content produces
   the same hash across Kubernetes versions.
@@ -329,10 +329,15 @@ def _pack_blocks(blocks: list[str], chunk_size: int, overlap: int) -> list[str]:
 def _merge_tiny(chunks: list[_RawChunk], chunk_size: int) -> list[_RawChunk]:
     """Merge adjacent chunks when their combined length fits *chunk_size*.
 
-    A merge happens only when at least one side is small
-    (``< chunk_size // 4``), which collapses tiny sections without gluing
-    together two substantial chunks.  The earlier chunk's heading metadata is
-    preserved.
+    A merge happens only when all of the following hold:
+
+    - at least one side is small (``< chunk_size // 4``), which collapses tiny
+      pieces without gluing together two substantial chunks;
+    - ``heading_path`` and ``anchor`` are identical, so citation metadata is
+      never attributed to the wrong heading.
+
+    The earlier chunk's heading metadata is preserved (it is identical to the
+    merged chunk's anyway).
     """
     if not chunks:
         return []
@@ -341,8 +346,13 @@ def _merge_tiny(chunks: list[_RawChunk], chunk_size: int) -> list[_RawChunk]:
     for chunk in chunks[1:]:
         prev = merged[-1]
         combined = len(prev.text) + 2 + len(chunk.text)
-        if combined <= chunk_size and (
-            len(prev.text) < threshold or len(chunk.text) < threshold
+        same_heading = (
+            prev.heading_path == chunk.heading_path and prev.anchor == chunk.anchor
+        )
+        if (
+            same_heading
+            and combined <= chunk_size
+            and (len(prev.text) < threshold or len(chunk.text) < threshold)
         ):
             prev.text = f"{prev.text}\n\n{chunk.text}"
         else:

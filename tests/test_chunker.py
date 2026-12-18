@@ -22,7 +22,12 @@ from __future__ import annotations
 
 import pytest
 
-from all_in_one.ingestion.chunker import chunk_document
+from all_in_one.ingestion.chunker import (
+    _Heading,
+    _merge_tiny,
+    _RawChunk,
+    chunk_document,
+)
 from all_in_one.ingestion.parser import ParsedDocument
 
 _DOC_URL = "https://kubernetes.io/docs/concepts/workloads/pods"
@@ -159,15 +164,20 @@ class TestLargeSectionSplitting:
 
 
 class TestTinySectionMerge:
-    def test_small_sections_merge_into_one_chunk(self):
+    def test_different_heading_sections_do_not_merge(self):
+        """Tiny chunks from different headings must keep separate citations."""
         body = "## A\n\nshort a\n\n## B\n\nshort b"
         chunks = chunk_document(_doc(body), chunk_size=1000, overlap=100)
-        assert len(chunks) == 1
-        assert "## A" in chunks[0].text
-        assert "## B" in chunks[0].text
-        # Earlier chunk's heading metadata is kept.
+        assert len(chunks) == 2
         assert chunks[0].heading_path == "A"
         assert chunks[0].anchor == "a"
+        assert chunks[0].citation_url == f"{_DOC_URL}#a"
+        assert "## A" in chunks[0].text
+        assert "## B" not in chunks[0].text
+        assert chunks[1].heading_path == "B"
+        assert chunks[1].anchor == "b"
+        assert chunks[1].citation_url == f"{_DOC_URL}#b"
+        assert "## B" in chunks[1].text
 
     def test_substantial_sections_do_not_merge(self):
         body = "## A\n\n" + "a" * 400 + "\n\n## B\n\n" + "b" * 400
@@ -175,6 +185,58 @@ class TestTinySectionMerge:
         assert len(chunks) == 2
         assert chunks[0].heading_path == "A"
         assert chunks[1].heading_path == "B"
+
+
+class TestMergeTiny:
+    """Unit tests for ``_merge_tiny`` heading-metadata guard."""
+
+    @staticmethod
+    def _raw(text: str, heading_path, anchor: str) -> _RawChunk:
+        return _RawChunk(text=text, heading_path=heading_path, anchor=anchor)
+
+    def test_identical_metadata_tiny_chunks_merge(self):
+        path = (_Heading(level=2, text="Alpha", anchor="alpha"),)
+        chunks = [
+            self._raw("a" * 10, path, "alpha"),
+            self._raw("b" * 10, path, "alpha"),
+        ]
+        merged = _merge_tiny(chunks, chunk_size=1000)
+        assert len(merged) == 1
+        assert merged[0].text == "a" * 10 + "\n\n" + "b" * 10
+        assert merged[0].heading_path == path
+        assert merged[0].anchor == "alpha"
+
+    def test_different_heading_path_not_merged(self):
+        path_a = (_Heading(level=2, text="Alpha", anchor="alpha"),)
+        path_b = (_Heading(level=2, text="Beta", anchor="beta"),)
+        chunks = [
+            self._raw("a" * 10, path_a, "alpha"),
+            self._raw("b" * 10, path_b, "beta"),
+        ]
+        merged = _merge_tiny(chunks, chunk_size=1000)
+        assert len(merged) == 2
+        assert merged[0].heading_path == path_a
+        assert merged[1].heading_path == path_b
+
+    def test_different_anchor_not_merged(self):
+        # Same heading_path object but different anchor (e.g. dedup suffix).
+        path = (_Heading(level=2, text="Repeat", anchor="repeat"),)
+        chunks = [
+            self._raw("a" * 10, path, "repeat"),
+            self._raw("b" * 10, path, "repeat-1"),
+        ]
+        merged = _merge_tiny(chunks, chunk_size=1000)
+        assert len(merged) == 2
+        assert merged[0].anchor == "repeat"
+        assert merged[1].anchor == "repeat-1"
+
+    def test_headingless_chunks_with_same_empty_metadata_merge(self):
+        chunks = [
+            self._raw("a" * 10, (), ""),
+            self._raw("b" * 10, (), ""),
+        ]
+        merged = _merge_tiny(chunks, chunk_size=1000)
+        assert len(merged) == 1
 
 
 # ---------------------------------------------------------------------------
