@@ -810,3 +810,54 @@ Qdrant (`QdrantClient(path=...)`) for chunk vectors and payloads.
   `epsilon * average_idf`, and idf can be exactly zero) — keyword noise
   is possible.
 - Corpus held fully in memory (~10k chunks — fine on CPU).
+
+---
+
+## Phase 6.3: Hybrid Retrieval (RRF)
+
+**Added:** `src/all_in_one/retrieval/hybrid_retriever.py` —
+`HybridRetriever`, `HybridRetrievalResult`, `HybridRetrievalError`.
+
+### Concepts introduced
+
+- **Dense vs BM25 retrieval** — dense retrieval (Phase 6.1) ranks by
+  semantic vector similarity; BM25 (Phase 6.2) ranks by literal term
+  overlap.  They fail differently: dense can miss exact identifiers,
+  BM25 can miss paraphrases.
+- **Why raw scores are never added** — dense scores are cosine
+  similarities bounded in `[-1, 1]`; BM25 scores are unbounded,
+  corpus-dependent term weights.  Their scales are incomparable, so a
+  weighted sum would be dominated by whichever scale is larger.
+- **Reciprocal Rank Fusion (RRF)** — fuses *rankings*, not scores.  Each
+  retriever contributes `1 / (rrf_k + rank)` for every chunk it
+  returned, summed across retrievers.  Default `rrf_k = 60` (the value
+  from the original RRF paper).  A chunk found by both retrievers gets
+  two contributions; a chunk found by one gets one.
+- **1-based ranks** — ranks are positions in each retriever's returned
+  list starting at 1, so the best hit contributes `1/(k+1)`, the second
+  `1/(k+2)`, etc.  RRF is defined over ranks, not scores; this is the
+  standard convention.  Zero-based ranks would instead give the top hit
+  `1/k` rather than `1/(k+1)`, changing the weighting.
+- **Deduplication by `chunk_id`** — the same chunk appearing in both
+  lists contributes once with both ranks recorded.  If the two results
+  disagree on any metadata field, `HybridRetrievalError` is raised
+  rather than silently picking one.
+- **Explainability** — each fused result preserves the original
+  `dense_score`/`bm25_score` untouched plus `dense_rank`/`bm25_rank`
+  (or `None` when absent), alongside the combined `rrf_score`.
+
+### Numerical example (rrf_k = 60)
+
+Chunk X ranked #1 by dense and #3 by BM25:
+`rrf = 1/(60+1) + 1/(60+3) = 0.01639 + 0.01587 = 0.03226`.
+Chunk Y ranked #1 by dense only: `rrf = 1/61 = 0.01639` — appearing in
+both lists roughly doubles a top-ranked chunk's fused score.
+
+### Limitations
+
+- RRF can only rerank what the component retrievers returned: a
+  relevant chunk missing from *both* candidate lists cannot be
+  recovered.
+- Fusion quality depends on each retriever's `top_k`: a chunk ranked
+  #6 by BM25 is invisible if BM25 was only asked for 5.
+- Ties are broken deterministically by `chunk_id` ascending.
